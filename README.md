@@ -1,11 +1,12 @@
-# mic-wifi (Wireless Mic & Network Alarm)
+# mic-wifi (Micro Karaoké Sans Fil & Alarme)
 
-Application de micro sans fil / interphone réseau temps réel avec déclenchement d'alarme (sirène) sur réseau local UDP, écrite en **Rust** + **Qt 6 QML** (`cxx-qt` 0.10) + **CPAL**.
+Application de micro karaoké sans fil / interphone réseau temps réel avec déclenchement de sirène sur réseau local UDP, écrite en **Rust** + **Qt 6 QML** (`cxx-qt` 0.10) + **CPAL**.
 
 ## Fonctionnalités
 
-- **Émetteur (Micro sans fil)** : capture microphone temps réel (`cpal`), rééchantillonnage `16 kHz` PCM mono, mode **Push-to-Talk** (souris ou touche `Espace`) ou **continu**, VU-mètre, réglage de gain, `Ping` UDP et déclenchement d'alarme distante.
+- **Émetteur (Micro Karaoké sans fil)** : capture microphone temps réel (`cpal`), rééchantillonnage `16 kHz` PCM mono, mode **Push-to-Talk** (souris/tactile ou touche `Espace`) ou **continu**, VU-mètre, réglage de gain, `Ping` UDP et déclenchement d'alarme distante.
 - **Récepteur (Haut-parleur & Sirène)** : écoute UDP (port `45454` par défaut), buffer circulaire lock-free (`ringbuf`), lecture audio faible latence, générateur de sirène bitonale intégré (`680 Hz` / `1180 Hz`) avec contrôle de volume et alerte visuelle.
+- **Option Interface Mobile / Téléphone** : bouton **Vue Mobile / Vue Bureau** dans la barre d'en-tête (et bascule automatique sur écran étroit `< 660 px`) offrant une interface portrait tactile à 3 onglets (**Micro Karaoké**, **Haut-parleur**, **Réseau**) adaptée aux téléphones (ex. Arch Linux ARM / Wayland mobile).
 
 ## Prérequis (Linux / Arch)
 
