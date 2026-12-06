@@ -1,0 +1,4 @@
+/target/
+.qmlls.ini
+**/*.rs.bk
+.DS_Store

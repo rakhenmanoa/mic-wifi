@@ -1,0 +1,179 @@
+use std::net::UdpSocket;
+
+pub const MAGIC: [u8; 4] = *b"WMIC";
+pub const PROTOCOL_VERSION: u8 = 1;
+pub const AUDIO_SAMPLE_RATE: u32 = 16_000;
+pub const DEFAULT_UDP_PORT: u16 = 45454;
+pub const MAX_AUDIO_SAMPLES_PER_PACKET: usize = 320; // 20 ms at 16 kHz
+
+const TYPE_AUDIO: u8 = 1;
+const TYPE_ALARM: u8 = 2;
+const TYPE_PING: u8 = 3;
+const TYPE_PONG: u8 = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Packet {
+    Audio {
+        seq: u32,
+        sample_rate: u32,
+        samples: Vec<i16>,
+    },
+    Alarm {
+        active: bool,
+    },
+    Ping {
+        timestamp_ms: u64,
+    },
+    Pong {
+        timestamp_ms: u64,
+    },
+}
+
+/// Encodes an audio frame into `buf` without extra heap allocations after warmup.
+pub fn encode_audio_into(seq: u32, sample_rate: u32, samples: &[i16], buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.reserve(14 + samples.len() * 2);
+    buf.extend_from_slice(&MAGIC);
+    buf.push(PROTOCOL_VERSION);
+    buf.push(TYPE_AUDIO);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    for &sample in samples {
+        buf.extend_from_slice(&sample.to_le_bytes());
+    }
+}
+
+/// Encodes any control or audio packet into a freshly allocated byte vector.
+pub fn encode_packet(packet: &Packet) -> Vec<u8> {
+    let mut buf = Vec::new();
+    match packet {
+        Packet::Audio {
+            seq,
+            sample_rate,
+            samples,
+        } => encode_audio_into(*seq, *sample_rate, samples, &mut buf),
+        Packet::Alarm { active } => {
+            buf.extend_from_slice(&MAGIC);
+            buf.push(PROTOCOL_VERSION);
+            buf.push(TYPE_ALARM);
+            buf.push(u8::from(*active));
+        }
+        Packet::Ping { timestamp_ms } => {
+            buf.extend_from_slice(&MAGIC);
+            buf.push(PROTOCOL_VERSION);
+            buf.push(TYPE_PING);
+            buf.extend_from_slice(&timestamp_ms.to_le_bytes());
+        }
+        Packet::Pong { timestamp_ms } => {
+            buf.extend_from_slice(&MAGIC);
+            buf.push(PROTOCOL_VERSION);
+            buf.push(TYPE_PONG);
+            buf.extend_from_slice(&timestamp_ms.to_le_bytes());
+        }
+    }
+    buf
+}
+
+/// Decodes a UDP datagram into a `Packet`, returning `None` for malformed packets.
+pub fn decode_packet(data: &[u8]) -> Option<Packet> {
+    if data.len() < 6 || data[0..4] != MAGIC || data[4] != PROTOCOL_VERSION {
+        return None;
+    }
+
+    match data[5] {
+        TYPE_AUDIO => {
+            if data.len() < 14 {
+                return None;
+            }
+            let seq = u32::from_le_bytes(data[6..10].try_into().ok()?);
+            let sample_rate = u32::from_le_bytes(data[10..14].try_into().ok()?);
+            let payload = &data[14..];
+            if payload.len() % 2 != 0 {
+                return None;
+            }
+            let mut samples = Vec::with_capacity(payload.len() / 2);
+            for chunk in payload.chunks_exact(2) {
+                samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            Some(Packet::Audio {
+                seq,
+                sample_rate,
+                samples,
+            })
+        }
+        TYPE_ALARM => {
+            if data.len() < 7 {
+                return None;
+            }
+            Some(Packet::Alarm {
+                active: data[6] != 0,
+            })
+        }
+        TYPE_PING => {
+            if data.len() < 14 {
+                return None;
+            }
+            let timestamp_ms = u64::from_le_bytes(data[6..14].try_into().ok()?);
+            Some(Packet::Ping { timestamp_ms })
+        }
+        TYPE_PONG => {
+            if data.len() < 14 {
+                return None;
+            }
+            let timestamp_ms = u64::from_le_bytes(data[6..14].try_into().ok()?);
+            Some(Packet::Pong { timestamp_ms })
+        }
+        _ => None,
+    }
+}
+
+/// Best-effort local LAN IP discovery without transmitting any network traffic.
+pub fn detect_local_ip() -> String {
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("192.0.2.1:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                return addr.ip().to_string();
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_audio_packet() {
+        let pkt = Packet::Audio {
+            seq: 42,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            samples: vec![-32768, -100, 0, 1234, 32767],
+        };
+        let encoded = encode_packet(&pkt);
+        assert_eq!(decode_packet(&encoded), Some(pkt));
+    }
+
+    #[test]
+    fn roundtrip_alarm_and_ping() {
+        for active in [false, true] {
+            let pkt = Packet::Alarm { active };
+            assert_eq!(decode_packet(&encode_packet(&pkt)), Some(pkt));
+        }
+        let ping = Packet::Ping {
+            timestamp_ms: 987654321,
+        };
+        assert_eq!(decode_packet(&encode_packet(&ping)), Some(ping));
+        let pong = Packet::Pong {
+            timestamp_ms: 987654321,
+        };
+        assert_eq!(decode_packet(&encode_packet(&pong)), Some(pong));
+    }
+
+    #[test]
+    fn rejects_invalid_packets() {
+        assert_eq!(decode_packet(b"BAD"), None);
+        assert_eq!(decode_packet(b"WMIC\x99\x01"), None);
+        assert_eq!(decode_packet(b"WMIC\x01\x01\x00\x00"), None);
+    }
+}

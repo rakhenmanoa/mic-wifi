@@ -1,0 +1,366 @@
+#[cxx_qt::bridge]
+pub mod qobject {
+    unsafe extern "C++" {
+        include!("cxx-qt-lib/qstring.h");
+        type QString = cxx_qt_lib::QString;
+    }
+
+    extern "RustQt" {
+        #[qobject]
+        #[qml_element]
+        #[qproperty(QString, local_ip)]
+        #[qproperty(QString, target_ip)]
+        #[qproperty(i32, udp_port)]
+        #[qproperty(bool, emitter_running)]
+        #[qproperty(bool, receiver_running)]
+        #[qproperty(bool, push_to_talk_mode)]
+        #[qproperty(bool, ptt_pressed)]
+        #[qproperty(f32, mic_level)]
+        #[qproperty(f32, rx_level)]
+        #[qproperty(bool, alarm_active)]
+        #[qproperty(bool, remote_alarm_sent)]
+        #[qproperty(f32, alarm_volume)]
+        #[qproperty(f32, mic_gain)]
+        #[qproperty(QString, status_text)]
+        #[qproperty(i32, tx_packets)]
+        #[qproperty(i32, rx_packets)]
+        type WirelessMicController = super::WirelessMicControllerRust;
+
+        #[qinvokable]
+        fn toggle_emitter(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn toggle_receiver(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn set_ptt_pressed_state(self: Pin<&mut WirelessMicController>, pressed: bool);
+
+        #[qinvokable]
+        fn set_push_to_talk(self: Pin<&mut WirelessMicController>, enabled: bool);
+
+        #[qinvokable]
+        fn set_gain(self: Pin<&mut WirelessMicController>, gain: f32);
+
+        #[qinvokable]
+        fn set_siren_volume(self: Pin<&mut WirelessMicController>, volume: f32);
+
+        #[qinvokable]
+        fn toggle_remote_alarm(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn silence_local_alarm(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn test_local_siren(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn send_ping(self: Pin<&mut WirelessMicController>);
+    }
+
+    impl cxx_qt::Threading for WirelessMicController {}
+}
+
+use crate::audio::{
+    now_millis, send_control_packet, start_emitter, start_receiver, EmitterHandle, ReceiverHandle,
+};
+use crate::protocol::{detect_local_ip, Packet, DEFAULT_UDP_PORT};
+use cxx_qt::{CxxQtType, Threading};
+use cxx_qt_lib::QString;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+pub struct WirelessMicControllerRust {
+    local_ip: QString,
+    target_ip: QString,
+    udp_port: i32,
+    emitter_running: bool,
+    receiver_running: bool,
+    push_to_talk_mode: bool,
+    ptt_pressed: bool,
+    mic_level: f32,
+    rx_level: f32,
+    alarm_active: bool,
+    remote_alarm_sent: bool,
+    alarm_volume: f32,
+    mic_gain: f32,
+    status_text: QString,
+    tx_packets: i32,
+    rx_packets: i32,
+
+    emitter: Option<EmitterHandle>,
+    receiver: Option<ReceiverHandle>,
+    telemetry_running: Arc<AtomicBool>,
+}
+
+impl Default for WirelessMicControllerRust {
+    fn default() -> Self {
+        let ip = detect_local_ip();
+        Self {
+            local_ip: QString::from(&ip),
+            target_ip: QString::from("127.0.0.1"),
+            udp_port: i32::from(DEFAULT_UDP_PORT),
+            emitter_running: false,
+            receiver_running: false,
+            push_to_talk_mode: true,
+            ptt_pressed: false,
+            mic_level: 0.0,
+            rx_level: 0.0,
+            alarm_active: false,
+            remote_alarm_sent: false,
+            alarm_volume: 0.75,
+            mic_gain: 1.2,
+            status_text: QString::from("Prêt — choisissez Émetteur, Récepteur, ou les deux."),
+            tx_packets: 0,
+            rx_packets: 0,
+            emitter: None,
+            receiver: None,
+            telemetry_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl qobject::WirelessMicController {
+    pub fn toggle_emitter(mut self: Pin<&mut Self>) {
+        if *self.emitter_running() {
+            if let Some(handle) = self.as_mut().rust_mut().emitter.take() {
+                handle.stop();
+            }
+            self.as_mut().set_emitter_running(false);
+            self.as_mut().set_ptt_pressed(false);
+            self.as_mut().set_mic_level(0.0);
+            self.as_mut()
+                .set_status_text(QString::from("Émetteur micro arrêté."));
+            self.as_mut().maybe_stop_telemetry();
+            return;
+        }
+
+        let target = self.target_ip().to_string();
+        let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
+        let gain = *self.mic_gain();
+
+        match start_emitter(&target, port, transmitting, gain) {
+            Ok(handle) => {
+                self.as_mut().rust_mut().emitter = Some(handle);
+                self.as_mut().set_emitter_running(true);
+                self.as_mut().set_status_text(QString::from(&format!(
+                    "Micro sans fil actif → {target}:{port}"
+                )));
+                self.as_mut().ensure_telemetry_thread();
+            }
+            Err(err) => {
+                self.as_mut().set_status_text(QString::from(&err));
+            }
+        }
+    }
+
+    pub fn toggle_receiver(mut self: Pin<&mut Self>) {
+        if *self.receiver_running() {
+            if let Some(handle) = self.as_mut().rust_mut().receiver.take() {
+                handle.stop();
+            }
+            self.as_mut().set_receiver_running(false);
+            self.as_mut().set_alarm_active(false);
+            self.as_mut().set_rx_level(0.0);
+            self.as_mut()
+                .set_status_text(QString::from("Récepteur arrêté."));
+            self.as_mut().maybe_stop_telemetry();
+            return;
+        }
+
+        let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let alarm_vol = *self.alarm_volume();
+        let qt_thread = self.qt_thread();
+
+        match start_receiver(port, alarm_vol, move |active| {
+            let _ = qt_thread.queue(move |mut qobj| {
+                qobj.as_mut().set_alarm_active(active);
+                let msg = if active {
+                    "ALARME DÉCLENCHÉE À DISTANCE !"
+                } else {
+                    "Alarme distante désactivée."
+                };
+                qobj.as_mut().set_status_text(QString::from(msg));
+            });
+        }) {
+            Ok(handle) => {
+                self.as_mut().rust_mut().receiver = Some(handle);
+                self.as_mut().set_receiver_running(true);
+                self.as_mut().set_status_text(QString::from(&format!(
+                    "Récepteur en écoute sur UDP :{port}"
+                )));
+                self.as_mut().ensure_telemetry_thread();
+            }
+            Err(err) => {
+                self.as_mut().set_status_text(QString::from(&err));
+            }
+        }
+    }
+
+    pub fn set_ptt_pressed_state(mut self: Pin<&mut Self>, pressed: bool) {
+        self.as_mut().set_ptt_pressed(pressed);
+        let ptt_mode = *self.push_to_talk_mode();
+        if let Some(emitter) = self.as_ref().rust().emitter.as_ref() {
+            emitter.state.set_transmitting(!ptt_mode || pressed);
+        }
+    }
+
+    pub fn set_push_to_talk(mut self: Pin<&mut Self>, enabled: bool) {
+        self.as_mut().set_push_to_talk_mode(enabled);
+        let pressed = *self.ptt_pressed();
+        if let Some(emitter) = self.as_ref().rust().emitter.as_ref() {
+            emitter.state.set_transmitting(!enabled || pressed);
+        }
+    }
+
+    pub fn set_gain(mut self: Pin<&mut Self>, gain: f32) {
+        let clamped = gain.clamp(0.0, 4.0);
+        self.as_mut().set_mic_gain(clamped);
+        if let Some(emitter) = self.as_ref().rust().emitter.as_ref() {
+            emitter.state.set_gain(clamped);
+        }
+    }
+
+    pub fn set_siren_volume(mut self: Pin<&mut Self>, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.as_mut().set_alarm_volume(clamped);
+        if let Some(receiver) = self.as_ref().rust().receiver.as_ref() {
+            receiver.state.set_alarm_volume(clamped);
+        }
+    }
+
+    pub fn toggle_remote_alarm(mut self: Pin<&mut Self>) {
+        let next = !*self.remote_alarm_sent();
+        let target = self.target_ip().to_string();
+        let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        match send_control_packet(&target, port, &Packet::Alarm { active: next }) {
+            Ok(()) => {
+                self.as_mut().set_remote_alarm_sent(next);
+                let msg = if next {
+                    format!("Signal ALARME envoyé à {target}:{port}")
+                } else {
+                    format!("Signal FIN D'ALARME envoyé à {target}:{port}")
+                };
+                self.as_mut().set_status_text(QString::from(&msg));
+            }
+            Err(err) => {
+                self.as_mut().set_status_text(QString::from(&err));
+            }
+        }
+    }
+
+    pub fn silence_local_alarm(mut self: Pin<&mut Self>) {
+        if let Some(receiver) = self.as_ref().rust().receiver.as_ref() {
+            receiver.state.set_alarm_active(false);
+        }
+        self.as_mut().set_alarm_active(false);
+        self.as_mut()
+            .set_status_text(QString::from("Sirène locale coupée."));
+    }
+
+    pub fn test_local_siren(mut self: Pin<&mut Self>) {
+        if !*self.receiver_running() {
+            self.as_mut().set_status_text(QString::from(
+                "Activez d'abord le Récepteur pour tester la sirène.",
+            ));
+            return;
+        }
+        let next = !*self.alarm_active();
+        if let Some(receiver) = self.as_ref().rust().receiver.as_ref() {
+            receiver.state.set_alarm_active(next);
+        }
+        self.as_mut().set_alarm_active(next);
+        let msg = if next {
+            "Test sirène locale activé."
+        } else {
+            "Test sirène locale arrêté."
+        };
+        self.as_mut().set_status_text(QString::from(msg));
+    }
+
+    pub fn send_ping(mut self: Pin<&mut Self>) {
+        let target = self.target_ip().to_string();
+        let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let pkt = Packet::Ping {
+            timestamp_ms: now_millis(),
+        };
+        match send_control_packet(&target, port, &pkt) {
+            Ok(()) => {
+                self.as_mut().set_status_text(QString::from(&format!(
+                    "Ping UDP envoyé vers {target}:{port}"
+                )));
+            }
+            Err(err) => {
+                self.as_mut().set_status_text(QString::from(&err));
+            }
+        }
+    }
+
+    fn ensure_telemetry_thread(self: Pin<&mut Self>) {
+        let flag = Arc::clone(&self.rust().telemetry_running);
+        if flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let qt_thread = self.qt_thread();
+        thread::spawn(move || {
+            while flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(50));
+                if qt_thread
+                    .queue(|mut qobj| {
+                        let mic_lvl = qobj
+                            .as_ref()
+                            .rust()
+                            .emitter
+                            .as_ref()
+                            .map(|e| e.state.mic_level())
+                            .unwrap_or(0.0);
+                        let tx_cnt = qobj
+                            .as_ref()
+                            .rust()
+                            .emitter
+                            .as_ref()
+                            .map(|e| e.state.tx_packets() as i32)
+                            .unwrap_or(0);
+                        let rx_lvl = qobj
+                            .as_ref()
+                            .rust()
+                            .receiver
+                            .as_ref()
+                            .map(|r| r.state.rx_level())
+                            .unwrap_or(0.0);
+                        let rx_cnt = qobj
+                            .as_ref()
+                            .rust()
+                            .receiver
+                            .as_ref()
+                            .map(|r| r.state.rx_packets() as i32)
+                            .unwrap_or(0);
+
+                        qobj.as_mut().set_mic_level(mic_lvl);
+                        qobj.as_mut().set_tx_packets(tx_cnt);
+                        qobj.as_mut().set_rx_level(rx_lvl);
+                        qobj.as_mut().set_rx_packets(rx_cnt);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn maybe_stop_telemetry(self: Pin<&mut Self>) {
+        if !*self.emitter_running() && !*self.receiver_running() {
+            self.rust()
+                .telemetry_running
+                .store(false, Ordering::SeqCst);
+        }
+    }
+}

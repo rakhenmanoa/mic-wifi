@@ -1,0 +1,15 @@
+[package]
+name = "wireless-mic-alarm"
+version = "0.1.0"
+edition = "2021"
+description = "Wireless microphone intercom and remote alarm over UDP using Rust, Qt 6 QML (CXX-Qt), and CPAL"
+
+[dependencies]
+cpal = "0.15"
+cxx = "1.0"
+cxx-qt = "0.10"
+cxx-qt-lib = { version = "0.10", features = ["qt_full"] }
+ringbuf = "0.4"
+
+[build-dependencies]
+cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
