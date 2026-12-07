@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/">
+    <file>mic-wifi.svg</file>
+  </qresource>
+</RCC>

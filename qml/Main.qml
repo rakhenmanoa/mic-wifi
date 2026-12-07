@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import Qt.labs.platform as Platform
 import com.wirelessmic.alarm 1.0
 
 ApplicationWindow {
@@ -59,6 +60,76 @@ ApplicationWindow {
         // Noir ou blanc, selon ce qui se lit le mieux sur un aplat donné.
         function on(color) {
             return (0.299 * color.r + 0.587 * color.g + 0.114 * color.b) > 0.55 ? "#1c1c1c" : "#ffffff"
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Zone de notification : icône de barre d'état avec un menu d'accès
+    // rapide au micro, au haut-parleur et à la sirène, fenêtre masquée.
+    // ------------------------------------------------------------------
+    // Fermer la fenêtre la masque : l'application reste joignable par la
+    // zone de notification, et « Quitter » la termine vraiment.
+    Component.onCompleted: Qt.quitOnLastWindowClosed = false
+
+    function showWindow() {
+        root.show()
+        root.raise()
+        root.requestActivate()
+    }
+
+    function toggleWindow() {
+        if (root.visible)
+            root.hide()
+        else
+            showWindow()
+    }
+
+    Platform.SystemTrayIcon {
+        id: tray
+        visible: true
+        icon.source: "qrc:/mic-wifi.svg"
+        tooltip: "mic-wifi — " + ctrl.status_text
+
+        onActivated: function (reason) {
+            if (reason === Platform.SystemTrayIcon.Trigger || reason === Platform.SystemTrayIcon.DoubleClick)
+                toggleWindow()
+        }
+
+        menu: Platform.Menu {
+            Platform.MenuItem {
+                text: root.visible ? "Masquer la fenêtre" : "Afficher la fenêtre"
+                onTriggered: toggleWindow()
+            }
+
+            Platform.MenuSeparator {}
+
+            Platform.MenuItem {
+                text: "Micro (émission)"
+                checkable: true
+                checked: ctrl.emitter_running
+                onTriggered: ctrl.toggle_emitter()
+            }
+
+            Platform.MenuItem {
+                text: "Haut-parleur (réception)"
+                checkable: true
+                checked: ctrl.receiver_running
+                onTriggered: ctrl.toggle_receiver()
+            }
+
+            Platform.MenuItem {
+                text: "Couper la sirène"
+                visible: ctrl.alarm_active
+                enabled: ctrl.alarm_active
+                onTriggered: ctrl.silence_local_alarm()
+            }
+
+            Platform.MenuSeparator {}
+
+            Platform.MenuItem {
+                text: "Quitter"
+                onTriggered: Qt.quit()
+            }
         }
     }
 

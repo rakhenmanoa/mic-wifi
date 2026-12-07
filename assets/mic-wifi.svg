@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b454c"/>
+      <stop offset="1" stop-color="#20262b"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#tile)"/>
+
+  <!-- Ondes WiFi de part et d'autre du micro -->
+  <g fill="none" stroke="#7ec86f" stroke-width="10" stroke-linecap="round" opacity="0.85">
+    <path d="M52 96a52 52 0 0 0 0 64"/>
+    <path d="M204 96a52 52 0 0 1 0 64"/>
+  </g>
+
+  <!-- Capsule du microphone -->
+  <rect x="102" y="42" width="52" height="112" rx="26" fill="#368e2d"/>
+
+  <!-- Berceau, pied et socle -->
+  <g fill="none" stroke="#dedede" stroke-width="12" stroke-linecap="round">
+    <path d="M80 116v14a48 48 0 0 0 96 0v-14"/>
+    <path d="M128 178v26"/>
+    <path d="M98 210h60"/>
+  </g>
+</svg>

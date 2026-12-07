@@ -1,0 +1,39 @@
+# Maintainer: rakhenmanoa
+pkgname=mic-wifi
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Micro karaoké sans fil et interphone réseau UDP, avec alarme distante (Rust + Qt 6 QML)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/rakhenmanoa/mic-wifi"
+license=('custom')
+depends=('gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'alsa-lib')
+makedepends=('cargo' 'rust' 'clang')
+optdepends=('qt6-wayland: session Wayland native'
+            'pipewire: serveur audio PipeWire')
+conflicts=('mic-wifi-git')
+source=("$pkgname::git+$url.git")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$srcdir/$pkgname"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+  cd "$srcdir/$pkgname"
+  CARGO_TARGET_DIR="$srcdir/target" cargo build --release --locked --offline
+}
+
+check() {
+  cd "$srcdir/$pkgname"
+  CARGO_TARGET_DIR="$srcdir/target" cargo test --release --locked --offline
+}
+
+package() {
+  cd "$srcdir/$pkgname"
+
+  install -Dm755 "$srcdir/target/release/wireless-mic-alarm" "$pkgdir/usr/bin/mic-wifi"
+  install -Dm644 assets/mic-wifi.desktop "$pkgdir/usr/share/applications/mic-wifi.desktop"
+  install -Dm644 assets/mic-wifi.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/mic-wifi.svg"
+}

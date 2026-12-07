@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Micro Karaoké Sans Fil & Alarme
+GenericName=Interphone réseau
+Comment=Micro karaoké sans fil et alarme distante sur réseau local UDP
+Exec=mic-wifi
+Icon=mic-wifi
+Terminal=false
+Categories=AudioVideo;Audio;Network;
+Keywords=micro;microphone;intercom;sirene;udp;karaoke;
+StartupNotify=true
+StartupWMClass=wireless-mic-alarm
