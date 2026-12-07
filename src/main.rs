@@ -1,6 +1,7 @@
 mod audio;
 mod bridge;
 mod protocol;
+mod theme;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QUrl};
 

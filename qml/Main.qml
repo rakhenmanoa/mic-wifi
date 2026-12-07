@@ -11,10 +11,55 @@ ApplicationWindow {
     minimumHeight: 480
     visible: true
     title: "Micro Karaoké Sans Fil & Alarme — Qt6 QML"
-    color: "#0b1220"
+    color: theme.page
 
     WirelessMicController {
         id: ctrl
+    }
+
+    // ------------------------------------------------------------------
+    // Thème : couleurs reprises du schéma KDE Plasma de l'utilisateur
+    // (accent compris), les nuances d'état étant dérivées de la palette.
+    // ------------------------------------------------------------------
+    QtObject {
+        id: theme
+
+        readonly property color page: ctrl.theme_page
+        readonly property color card: ctrl.theme_card
+        readonly property color field: ctrl.theme_field
+        readonly property color border: ctrl.theme_border
+        readonly property color text: ctrl.theme_text
+        readonly property color textMuted: ctrl.theme_text_muted
+        readonly property color textStrong: ctrl.theme_text_strong
+
+        readonly property color accent: ctrl.theme_accent
+        readonly property color accentHover: Qt.lighter(accent, 1.18)
+        readonly property color accentDown: Qt.darker(accent, 1.18)
+        readonly property color accentSoft: Qt.lighter(accent, 1.55)
+        readonly property color onAccent: ctrl.theme_accent_text
+
+        readonly property color positive: ctrl.theme_positive
+        readonly property color positiveHover: Qt.lighter(positive, 1.15)
+        readonly property color positiveDown: Qt.darker(positive, 1.2)
+        readonly property color positiveSoft: Qt.lighter(positive, 1.45)
+
+        readonly property color negative: ctrl.theme_negative
+        readonly property color negativeHover: Qt.lighter(negative, 1.15)
+        readonly property color negativeDown: Qt.darker(negative, 1.25)
+        readonly property color negativeSoft: Qt.lighter(negative, 1.45)
+
+        readonly property color warning: ctrl.theme_warning
+        readonly property color warningHover: Qt.lighter(warning, 1.15)
+        readonly property color warningDown: Qt.darker(warning, 1.2)
+
+        readonly property color ghost: field
+        readonly property color ghostHover: card
+        readonly property color ghostDown: page
+
+        // Noir ou blanc, selon ce qui se lit le mieux sur un aplat donné.
+        function on(color) {
+            return (0.299 * color.r + 0.587 * color.g + 0.114 * color.b) > 0.55 ? "#1c1c1c" : "#ffffff"
+        }
     }
 
     // ------------------------------------------------------------------
@@ -25,14 +70,14 @@ ApplicationWindow {
     component Card: Rectangle {
         id: card
         property bool active: false
-        property color accent: "#38bdf8"
+        property color accent: theme.accent
         property int padding: 18
         property int spacing: 14
         default property alias contentData: col.data
 
         radius: 14
-        color: "#1e293b"
-        border.color: card.active ? card.accent : "#334155"
+        color: theme.card
+        border.color: card.active ? card.accent : theme.border
         border.width: card.active ? 2 : 1
         implicitHeight: col.implicitHeight + card.padding * 2
         implicitWidth: col.implicitWidth + card.padding * 2
@@ -51,7 +96,7 @@ ApplicationWindow {
     component Chip: Rectangle {
         id: chip
         property string label: ""
-        property color tone: "#64748b"
+        property color tone: theme.textMuted
 
         implicitWidth: chipLabel.implicitWidth + 18
         implicitHeight: 24
@@ -79,12 +124,12 @@ ApplicationWindow {
 
         function tone(v) {
             switch (v) {
-            case "primary": return ["#0ea5e9", "#0284c7", "#38bdf8"]
-            case "success": return ["#16a34a", "#15803d", "#22c55e"]
-            case "danger":  return ["#dc2626", "#b91c1c", "#ef4444"]
-            case "warning": return ["#d97706", "#b45309", "#f59e0b"]
-            case "ghost":   return ["#0f172a", "#1e293b", "#273449"]
-            default:        return ["#334155", "#1e293b", "#475569"]
+            case "primary": return [theme.accent, theme.accentDown, theme.accentHover]
+            case "success": return [theme.positive, theme.positiveDown, theme.positiveHover]
+            case "danger":  return [theme.negative, theme.negativeDown, theme.negativeHover]
+            case "warning": return [theme.warning, theme.warningDown, theme.warningHover]
+            case "ghost":   return [theme.ghost, theme.ghostDown, theme.ghostHover]
+            default:        return [theme.card, theme.page, theme.border]
             }
         }
 
@@ -101,19 +146,19 @@ ApplicationWindow {
             radius: 9
             color: control.enabled
                    ? (control.down ? tones[1] : control.hovered ? tones[2] : tones[0])
-                   : "#1e293b"
+                   : theme.card
             opacity: control.enabled ? 1.0 : 0.45
             border.width: control.activeFocus ? 2 : (ghost ? 1 : 0)
             border.color: control.activeFocus
-                          ? "#7dd3fc"
-                          : ghost ? (control.hovered ? "#64748b" : "#475569") : "transparent"
+                          ? theme.accentSoft
+                          : ghost ? (control.hovered ? theme.textMuted : theme.border) : "transparent"
 
             Behavior on color { ColorAnimation { duration: 90 } }
         }
 
         contentItem: Label {
             text: control.text
-            color: "#ffffff"
+            color: theme.on(control.tone(control.variant)[0])
             font.pixelSize: control.fontSize
             font.bold: true
             horizontalAlignment: Text.AlignHCenter
@@ -126,10 +171,10 @@ ApplicationWindow {
     component VField: TextField {
         id: field
         height: 38
-        color: "#f8fafc"
-        placeholderTextColor: "#64748b"
-        selectionColor: "#0ea5e9"
-        selectedTextColor: "#0b1220"
+        color: theme.textStrong
+        placeholderTextColor: theme.textMuted
+        selectionColor: theme.accent
+        selectedTextColor: theme.onAccent
         font.pixelSize: 14
         leftPadding: 10
         rightPadding: 10
@@ -137,8 +182,8 @@ ApplicationWindow {
 
         background: Rectangle {
             radius: 8
-            color: "#0b1220"
-            border.color: field.activeFocus ? "#38bdf8" : "#475569"
+            color: theme.field
+            border.color: field.activeFocus ? theme.accent : theme.border
             border.width: field.activeFocus ? 2 : 1
 
             Behavior on border.color { ColorAnimation { duration: 120 } }
@@ -152,7 +197,7 @@ ApplicationWindow {
 
         contentItem: Label {
             text: cb.text
-            color: cb.enabled ? "#e2e8f0" : "#94a3b8"
+            color: cb.enabled ? theme.text : theme.textMuted
             font.pixelSize: 13
             leftPadding: cb.indicator.width + cb.spacing
             verticalAlignment: Text.AlignVCenter
@@ -165,15 +210,15 @@ ApplicationWindow {
             x: cb.leftPadding
             y: cb.topPadding + (cb.availableHeight - height) / 2
             radius: 5
-            color: cb.checked ? "#0ea5e9" : "#0b1220"
-            border.color: cb.checked ? "#7dd3fc" : "#475569"
+            color: cb.checked ? theme.accent : theme.field
+            border.color: cb.checked ? theme.accentSoft : theme.border
             border.width: 1
 
             Label {
                 anchors.centerIn: parent
                 text: "✓"
                 visible: cb.checked
-                color: "#ffffff"
+                color: theme.on(theme.accent)
                 font.bold: true
                 font.pixelSize: 13
             }
@@ -192,15 +237,15 @@ ApplicationWindow {
             width: s.availableWidth
             height: 6
             radius: 3
-            color: "#0b1220"
-            border.color: "#334155"
+            color: theme.field
+            border.color: theme.border
             border.width: 1
 
             Rectangle {
                 width: Math.max(0, s.visualPosition * parent.width)
                 height: parent.height
                 radius: 3
-                color: "#38bdf8"
+                color: theme.accent
             }
         }
 
@@ -210,8 +255,8 @@ ApplicationWindow {
             width: 20
             height: 20
             radius: 10
-            color: s.pressed ? "#0ea5e9" : "#f8fafc"
-            border.color: "#0ea5e9"
+            color: s.pressed ? theme.accent : theme.textStrong
+            border.color: theme.accent
             border.width: 2
         }
     }
@@ -220,14 +265,14 @@ ApplicationWindow {
     component LevelMeter: Rectangle {
         id: meter
         property real level: 0
-        property color barColor: "#22c55e"
+        property color barColor: theme.positive
 
         readonly property real clamped: Math.max(0, Math.min(1, meter.level))
 
         height: 14
         radius: height / 2
-        color: "#0b1220"
-        border.color: "#334155"
+        color: theme.field
+        border.color: theme.border
         border.width: 1
         clip: true
 
@@ -253,7 +298,7 @@ ApplicationWindow {
                         anchors.right: parent.right
                         width: 1
                         height: parent.height
-                        color: "#1e293b"
+                        color: theme.card
                         opacity: 0.7
                     }
                 }
@@ -262,14 +307,14 @@ ApplicationWindow {
     }
 
     function micColor(level) {
-        return level > 0.8 ? "#ef4444" : level > 0.5 ? "#eab308" : "#22c55e"
+        return level > 0.8 ? theme.negative : level > 0.5 ? theme.warning : theme.positive
     }
 
     function pingTone(ms) {
-        if (ms < 0) return "#64748b"
-        if (ms < 80) return "#22c55e"
-        if (ms < 200) return "#eab308"
-        return "#ef4444"
+        if (ms < 0) return theme.textMuted
+        if (ms < 80) return theme.positive
+        if (ms < 200) return theme.warning
+        return theme.negative
     }
 
     // Option interface mobile : manuelle ou automatique si l'écran est étroit (téléphone)
@@ -328,8 +373,8 @@ ApplicationWindow {
             Layout.fillWidth: true
             height: root.isMobile ? 62 : 74
             radius: 14
-            color: "#1e293b"
-            border.color: "#334155"
+            color: theme.card
+            border.color: theme.border
             border.width: 1
 
             RowLayout {
@@ -345,7 +390,7 @@ ApplicationWindow {
                         text: root.isMobile ? "Micro Karaoké" : "Micro Karaoké Sans Fil & Alarme"
                         font.pixelSize: root.isMobile ? 18 : 21
                         font.bold: true
-                        color: "#f8fafc"
+                        color: theme.textStrong
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }
@@ -355,7 +400,7 @@ ApplicationWindow {
                               ? ctrl.local_ip + " · UDP " + ctrl.udp_port
                               : "IP locale " + ctrl.local_ip + "   ·   UDP 16 kHz PCM mono"
                         font.pixelSize: 12
-                        color: "#94a3b8"
+                        color: theme.textMuted
                         elide: Text.ElideRight
                         Layout.fillWidth: true
                     }
@@ -366,11 +411,11 @@ ApplicationWindow {
                     spacing: 6
                     Chip {
                         label: "MIC ON"
-                        tone: ctrl.emitter_running ? "#38bdf8" : "#64748b"
+                        tone: ctrl.emitter_running ? theme.accent : theme.textMuted
                     }
                     Chip {
                         label: "RX ON"
-                        tone: ctrl.receiver_running ? "#22c55e" : "#64748b"
+                        tone: ctrl.receiver_running ? theme.positive : theme.textMuted
                     }
                 }
 
@@ -379,7 +424,7 @@ ApplicationWindow {
                     spacing: 8
                     Label {
                         text: "Port UDP"
-                        color: "#94a3b8"
+                        color: theme.textMuted
                         font.pixelSize: 12
                     }
                     VField {
@@ -417,8 +462,8 @@ ApplicationWindow {
             visible: ctrl.alarm_active
             height: visible ? (root.isMobile ? 58 : 62) : 0
             radius: 12
-            color: root.alarmFlash ? "#dc2626" : "#7f1d1d"
-            border.color: "#fca5a5"
+            color: root.alarmFlash ? theme.negative : theme.negativeDown
+            border.color: theme.negativeSoft
             border.width: 2
 
             RowLayout {
@@ -430,7 +475,7 @@ ApplicationWindow {
                     text: root.isMobile ? "⚠  ALARME ACTIVE !" : "⚠  ALARME ACTIVE SUR LE RÉCEPTEUR !"
                     font.pixelSize: root.isMobile ? 15 : 17
                     font.bold: true
-                    color: "#ffffff"
+                    color: theme.on(theme.negative)
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                 }
@@ -459,7 +504,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 active: ctrl.emitter_running
-                accent: "#38bdf8"
+                accent: theme.accent
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -469,12 +514,12 @@ ApplicationWindow {
                         font.pixelSize: 15
                         font.bold: true
                         font.letterSpacing: 1.2
-                        color: "#38bdf8"
+                        color: theme.accent
                     }
                     Item { Layout.fillWidth: true }
                     Chip {
                         label: ctrl.emitter_running ? "EN DIRECT" : "ARRÊTÉ"
-                        tone: ctrl.emitter_running ? "#22c55e" : "#64748b"
+                        tone: ctrl.emitter_running ? theme.positive : theme.textMuted
                     }
                 }
 
@@ -483,7 +528,7 @@ ApplicationWindow {
                     spacing: 8
                     Label {
                         text: "Cible"
-                        color: "#94a3b8"
+                        color: theme.textMuted
                         font.pixelSize: 12
                     }
                     VField {
@@ -511,14 +556,14 @@ ApplicationWindow {
                     implicitHeight: 22
                     Label {
                         text: "Latence"
-                        color: "#94a3b8"
+                        color: theme.textMuted
                         font.pixelSize: 12
                     }
                     Chip {
                         label: ctrl.ping_in_flight
                                ? "MESURE…"
                                : (ctrl.ping_ms >= 0 ? ctrl.ping_ms + " ms" : "INCONNUE")
-                        tone: ctrl.ping_in_flight ? "#38bdf8" : root.pingTone(ctrl.ping_ms)
+                        tone: ctrl.ping_in_flight ? theme.accent : root.pingTone(ctrl.ping_ms)
                     }
                     Item { Layout.fillWidth: true }
                 }
@@ -547,12 +592,12 @@ ApplicationWindow {
                     radius: 12
                     opacity: ctrl.emitter_running ? 1.0 : 0.4
                     color: {
-                        if (!ctrl.emitter_running) return "#334155"
-                        if (!ctrl.push_to_talk_mode || ctrl.ptt_pressed) return "#16a34a"
-                        return "#1d4ed8"
+                        if (!ctrl.emitter_running) return theme.border
+                        if (!ctrl.push_to_talk_mode || ctrl.ptt_pressed) return theme.positive
+                        return theme.accent
                     }
                     border.color: (ctrl.emitter_running && (!ctrl.push_to_talk_mode || ctrl.ptt_pressed))
-                                  ? "#86efac" : "#60a5fa"
+                                  ? theme.positiveSoft : theme.accentSoft
                     border.width: 2
 
                     Behavior on color { ColorAnimation { duration: 100 } }
@@ -571,7 +616,7 @@ ApplicationWindow {
                                 if (!ctrl.push_to_talk_mode) return "MICRO OUVERT EN CONTINU"
                                 return ctrl.ptt_pressed ? "VOUS CHANTEZ EN DIRECT…" : "MAINTENIR POUR CHANTER"
                             }
-                            color: "#ffffff"
+                            color: theme.on(deskPtt.color)
                             font.bold: true
                             font.pixelSize: 14
                             elide: Text.ElideRight
@@ -582,7 +627,7 @@ ApplicationWindow {
                             horizontalAlignment: Text.AlignHCenter
                             visible: ctrl.emitter_running && ctrl.push_to_talk_mode
                             text: ctrl.ptt_pressed ? "relâchez pour couper" : "ou appuyez sur Espace"
-                            color: "#e2e8f0"
+                            color: theme.text
                             font.pixelSize: 11
                             opacity: 0.85
                         }
@@ -606,13 +651,13 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Label {
                             text: "Niveau micro"
-                            color: "#94a3b8"
+                            color: theme.textMuted
                             font.pixelSize: 12
                         }
                         Item { Layout.fillWidth: true }
                         Label {
                             text: Math.round(Math.min(1, ctrl.mic_level) * 100) + " %"
-                            color: "#cbd5e1"
+                            color: theme.text
                             font.pixelSize: 11
                         }
                     }
@@ -629,7 +674,7 @@ ApplicationWindow {
                     spacing: 10
                     Label {
                         text: "Gain"
-                        color: "#94a3b8"
+                        color: theme.textMuted
                         font.pixelSize: 12
                     }
                     VSlider {
@@ -642,7 +687,7 @@ ApplicationWindow {
                     }
                     Label {
                         text: ctrl.mic_gain.toFixed(1) + "×"
-                        color: "#e2e8f0"
+                        color: theme.text
                         font.pixelSize: 12
                         horizontalAlignment: Text.AlignRight
                         Layout.preferredWidth: 34
@@ -669,7 +714,7 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 active: ctrl.receiver_running
-                accent: "#22c55e"
+                accent: theme.positive
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -679,19 +724,19 @@ ApplicationWindow {
                         font.pixelSize: 15
                         font.bold: true
                         font.letterSpacing: 1.2
-                        color: "#4ade80"
+                        color: theme.positiveSoft
                     }
                     Item { Layout.fillWidth: true }
                     Chip {
                         label: ctrl.receiver_running ? "À L'ÉCOUTE" : "ARRÊTÉ"
-                        tone: ctrl.receiver_running ? "#22c55e" : "#64748b"
+                        tone: ctrl.receiver_running ? theme.positive : theme.textMuted
                     }
                 }
 
                 Label {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
-                    color: "#94a3b8"
+                    color: theme.textMuted
                     font.pixelSize: 12
                     lineHeight: 1.25
                     text: "Écoute les paquets audio UDP sur le port " + ctrl.udp_port
@@ -714,20 +759,20 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Label {
                             text: "Niveau de sortie"
-                            color: "#94a3b8"
+                            color: theme.textMuted
                             font.pixelSize: 12
                         }
                         Item { Layout.fillWidth: true }
                         Label {
                             text: Math.round(Math.min(1, ctrl.rx_level) * 100) + " %"
-                            color: "#cbd5e1"
+                            color: theme.text
                             font.pixelSize: 11
                         }
                     }
                     LevelMeter {
                         Layout.fillWidth: true
                         level: ctrl.rx_level
-                        barColor: ctrl.alarm_active ? "#ef4444" : "#38bdf8"
+                        barColor: ctrl.alarm_active ? theme.negative : theme.accent
                     }
                 }
 
@@ -736,7 +781,7 @@ ApplicationWindow {
                     spacing: 10
                     Label {
                         text: "Sirène"
-                        color: "#94a3b8"
+                        color: theme.textMuted
                         font.pixelSize: 12
                     }
                     VSlider {
@@ -749,7 +794,7 @@ ApplicationWindow {
                     }
                     Label {
                         text: Math.round(ctrl.alarm_volume * 100) + " %"
-                        color: "#e2e8f0"
+                        color: theme.text
                         font.pixelSize: 12
                         horizontalAlignment: Text.AlignRight
                         Layout.preferredWidth: 38
@@ -772,8 +817,8 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     implicitHeight: 82
                     radius: 10
-                    color: "#0b1220"
-                    border.color: "#334155"
+                    color: theme.field
+                    border.color: theme.border
 
                     ColumnLayout {
                         anchors.fill: parent
@@ -784,7 +829,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Label {
                                 text: "TÉLÉMÉTRIE UDP"
-                                color: "#94a3b8"
+                                color: theme.textMuted
                                 font.bold: true
                                 font.pixelSize: 11
                                 font.letterSpacing: 0.8
@@ -800,13 +845,13 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Label {
                                 text: "TX " + ctrl.tx_packets + " paquets"
-                                color: "#e2e8f0"
+                                color: theme.text
                                 font.pixelSize: 12
                             }
                             Item { Layout.fillWidth: true }
                             Label {
                                 text: "RX " + ctrl.rx_packets + " paquets"
-                                color: "#e2e8f0"
+                                color: theme.text
                                 font.pixelSize: 12
                             }
                         }
@@ -853,7 +898,7 @@ ApplicationWindow {
                             visible: index === 0 ? ctrl.emitter_running
                                    : index === 1 ? ctrl.receiver_running
                                    : false
-                            color: index === 0 ? "#38bdf8" : "#22c55e"
+                            color: index === 0 ? theme.accent : theme.positive
                         }
                     }
                 }
@@ -884,14 +929,14 @@ ApplicationWindow {
                         padding: 16
                         spacing: 14
                         active: ctrl.emitter_running
-                        accent: "#38bdf8"
+                        accent: theme.accent
 
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
                             Label {
                                 text: ctrl.target_ip + ":" + ctrl.udp_port
-                                color: "#94a3b8"
+                                color: theme.textMuted
                                 font.pixelSize: 13
                                 elide: Text.ElideMiddle
                                 Layout.fillWidth: true
@@ -947,12 +992,12 @@ ApplicationWindow {
                                 radius: width / 2
                                 opacity: ctrl.emitter_running ? 1.0 : 0.4
                                 color: {
-                                    if (!ctrl.emitter_running) return "#334155"
-                                    if (!ctrl.push_to_talk_mode || ctrl.ptt_pressed) return "#16a34a"
-                                    return "#1d4ed8"
+                                    if (!ctrl.emitter_running) return theme.border
+                                    if (!ctrl.push_to_talk_mode || ctrl.ptt_pressed) return theme.positive
+                                    return theme.accent
                                 }
                                 border.color: (ctrl.emitter_running && (!ctrl.push_to_talk_mode || ctrl.ptt_pressed))
-                                              ? "#86efac" : "#60a5fa"
+                                              ? theme.positiveSoft : theme.accentSoft
                                 border.width: 4 + Math.min(1, ctrl.mic_level) * 10
 
                                 Behavior on color { ColorAnimation { duration: 100 } }
@@ -971,7 +1016,7 @@ ApplicationWindow {
                                             if (!ctrl.push_to_talk_mode) return "CHANT EN DIRECT"
                                             return ctrl.ptt_pressed ? "EN ÉMISSION…" : "MAINTENIR POUR CHANTER"
                                         }
-                                        color: "#ffffff"
+                                        color: theme.on(micPad.color)
                                         font.bold: true
                                         font.pixelSize: 17
                                     }
@@ -982,7 +1027,7 @@ ApplicationWindow {
                                         text: ctrl.emitter_running
                                               ? (ctrl.push_to_talk_mode ? "Appuyez et maintenez" : "Micro ouvert en continu")
                                               : "Appuyez sur Activer Micro"
-                                        color: "#e2e8f0"
+                                        color: theme.text
                                         font.pixelSize: 12
                                     }
                                 }
@@ -1011,7 +1056,7 @@ ApplicationWindow {
                             spacing: 10
                             Label {
                                 text: "Gain"
-                                color: "#94a3b8"
+                                color: theme.textMuted
                                 font.pixelSize: 13
                             }
                             VSlider {
@@ -1024,7 +1069,7 @@ ApplicationWindow {
                             }
                             Label {
                                 text: ctrl.mic_gain.toFixed(1) + "×"
-                                color: "#e2e8f0"
+                                color: theme.text
                                 font.pixelSize: 13
                                 horizontalAlignment: Text.AlignRight
                                 Layout.preferredWidth: 36
@@ -1052,19 +1097,19 @@ ApplicationWindow {
                         padding: 16
                         spacing: 16
                         active: ctrl.receiver_running
-                        accent: "#22c55e"
+                        accent: theme.positive
 
                         Label {
                             text: "Récepteur audio & sirène"
                             font.pixelSize: 17
                             font.bold: true
-                            color: "#4ade80"
+                            color: theme.positiveSoft
                         }
 
                         Label {
                             Layout.fillWidth: true
                             wrapMode: Text.WordWrap
-                            color: "#94a3b8"
+                            color: theme.textMuted
                             font.pixelSize: 13
                             lineHeight: 1.25
                             text: "Activez ce mode si cet appareil sert d'enceinte / récepteur sur le port UDP "
@@ -1087,13 +1132,13 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Label {
                                     text: "Niveau de sortie"
-                                    color: "#94a3b8"
+                                    color: theme.textMuted
                                     font.pixelSize: 13
                                 }
                                 Item { Layout.fillWidth: true }
                                 Label {
                                     text: Math.round(Math.min(1, ctrl.rx_level) * 100) + " %"
-                                    color: "#cbd5e1"
+                                    color: theme.text
                                     font.pixelSize: 12
                                 }
                             }
@@ -1101,7 +1146,7 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 height: 18
                                 level: ctrl.rx_level
-                                barColor: ctrl.alarm_active ? "#ef4444" : "#38bdf8"
+                                barColor: ctrl.alarm_active ? theme.negative : theme.accent
                             }
                         }
 
@@ -1110,7 +1155,7 @@ ApplicationWindow {
                             spacing: 10
                             Label {
                                 text: "Sirène"
-                                color: "#94a3b8"
+                                color: theme.textMuted
                                 font.pixelSize: 13
                             }
                             VSlider {
@@ -1123,7 +1168,7 @@ ApplicationWindow {
                             }
                             Label {
                                 text: Math.round(ctrl.alarm_volume * 100) + " %"
-                                color: "#e2e8f0"
+                                color: theme.text
                                 font.pixelSize: 13
                                 horizontalAlignment: Text.AlignRight
                                 Layout.preferredWidth: 40
@@ -1152,28 +1197,28 @@ ApplicationWindow {
                             text: "Connexion réseau Wi-Fi / UDP"
                             font.pixelSize: 17
                             font.bold: true
-                            color: "#f8fafc"
+                            color: theme.textStrong
                         }
 
                         Rectangle {
                             Layout.fillWidth: true
                             height: 52
                             radius: 10
-                            color: "#0b1220"
-                            border.color: "#334155"
+                            color: theme.field
+                            border.color: theme.border
 
                             RowLayout {
                                 anchors.fill: parent
                                 anchors.margins: 12
                                 Label {
                                     text: "Mon IP locale"
-                                    color: "#94a3b8"
+                                    color: theme.textMuted
                                     font.pixelSize: 13
                                 }
                                 Item { Layout.fillWidth: true }
                                 Label {
                                     text: ctrl.local_ip
-                                    color: "#38bdf8"
+                                    color: theme.accent
                                     font.bold: true
                                     font.pixelSize: 14
                                 }
@@ -1182,7 +1227,7 @@ ApplicationWindow {
 
                         Label {
                             text: "Adresse IP du récepteur (PC / enceinte)"
-                            color: "#94a3b8"
+                            color: theme.textMuted
                             font.pixelSize: 13
                         }
 
@@ -1202,7 +1247,7 @@ ApplicationWindow {
                             spacing: 10
                             Label {
                                 text: "Port UDP"
-                                color: "#94a3b8"
+                                color: theme.textMuted
                                 font.pixelSize: 13
                             }
                             VField {
@@ -1251,8 +1296,8 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             implicitHeight: 74
                             radius: 10
-                            color: "#0b1220"
-                            border.color: "#334155"
+                            color: theme.field
+                            border.color: theme.border
 
                             ColumnLayout {
                                 anchors.fill: parent
@@ -1260,7 +1305,7 @@ ApplicationWindow {
                                 spacing: 6
                                 Label {
                                     text: "TÉLÉMÉTRIE UDP"
-                                    color: "#94a3b8"
+                                    color: theme.textMuted
                                     font.bold: true
                                     font.pixelSize: 11
                                     font.letterSpacing: 0.8
@@ -1269,13 +1314,13 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     Label {
                                         text: "TX " + ctrl.tx_packets
-                                        color: "#e2e8f0"
+                                        color: theme.text
                                         font.pixelSize: 13
                                     }
                                     Item { Layout.fillWidth: true }
                                     Label {
                                         text: "RX " + ctrl.rx_packets
-                                        color: "#e2e8f0"
+                                        color: theme.text
                                         font.pixelSize: 13
                                     }
                                 }
@@ -1293,8 +1338,8 @@ ApplicationWindow {
             Layout.fillWidth: true
             height: 38
             radius: 10
-            color: "#1e293b"
-            border.color: "#334155"
+            color: theme.card
+            border.color: theme.border
             border.width: 1
 
             RowLayout {
@@ -1307,9 +1352,9 @@ ApplicationWindow {
                     width: 8
                     height: 8
                     radius: 4
-                    color: ctrl.emitter_running ? "#38bdf8"
-                         : ctrl.receiver_running ? "#22c55e"
-                         : "#64748b"
+                    color: ctrl.emitter_running ? theme.accent
+                         : ctrl.receiver_running ? theme.positive
+                         : theme.textMuted
 
                     Behavior on color { ColorAnimation { duration: 150 } }
                 }
@@ -1318,14 +1363,14 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     elide: Text.ElideRight
                     text: ctrl.status_text
-                    color: "#cbd5e1"
+                    color: theme.text
                     font.pixelSize: 12
                 }
 
                 Label {
                     visible: root.width >= 520
                     text: "TX " + ctrl.tx_packets + " · RX " + ctrl.rx_packets
-                    color: "#94a3b8"
+                    color: theme.textMuted
                     font.pixelSize: 11
                 }
             }

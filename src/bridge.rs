@@ -26,6 +26,18 @@ pub mod qobject {
         #[qproperty(i32, rx_packets)]
         #[qproperty(bool, ping_in_flight)]
         #[qproperty(i32, ping_ms)]
+        #[qproperty(QString, theme_page)]
+        #[qproperty(QString, theme_card)]
+        #[qproperty(QString, theme_field)]
+        #[qproperty(QString, theme_border)]
+        #[qproperty(QString, theme_text)]
+        #[qproperty(QString, theme_text_muted)]
+        #[qproperty(QString, theme_text_strong)]
+        #[qproperty(QString, theme_accent)]
+        #[qproperty(QString, theme_accent_text)]
+        #[qproperty(QString, theme_positive)]
+        #[qproperty(QString, theme_negative)]
+        #[qproperty(QString, theme_warning)]
         type WirelessMicController = super::WirelessMicControllerRust;
 
         #[qinvokable]
@@ -99,6 +111,20 @@ pub struct WirelessMicControllerRust {
     /// Dernier aller-retour mesuré en millisecondes, `-1` si inconnu ou échec.
     ping_ms: i32,
 
+    // Palette lue au démarrage dans le schéma de couleurs KDE Plasma.
+    theme_page: QString,
+    theme_card: QString,
+    theme_field: QString,
+    theme_border: QString,
+    theme_text: QString,
+    theme_text_muted: QString,
+    theme_text_strong: QString,
+    theme_accent: QString,
+    theme_accent_text: QString,
+    theme_positive: QString,
+    theme_negative: QString,
+    theme_warning: QString,
+
     emitter: Option<EmitterHandle>,
     receiver: Option<ReceiverHandle>,
     telemetry_running: Arc<AtomicBool>,
@@ -108,6 +134,8 @@ pub struct WirelessMicControllerRust {
 
 impl Default for WirelessMicControllerRust {
     fn default() -> Self {
+        let theme = crate::theme::load();
+
         let ip = detect_local_ip();
         Self {
             local_ip: QString::from(&ip),
@@ -128,6 +156,18 @@ impl Default for WirelessMicControllerRust {
             rx_packets: 0,
             ping_in_flight: false,
             ping_ms: -1,
+            theme_page: QString::from(&theme.page),
+            theme_card: QString::from(&theme.card),
+            theme_field: QString::from(&theme.field),
+            theme_border: QString::from(&theme.border),
+            theme_text: QString::from(&theme.text),
+            theme_text_muted: QString::from(&theme.text_muted),
+            theme_text_strong: QString::from(&theme.text_strong),
+            theme_accent: QString::from(&theme.accent),
+            theme_accent_text: QString::from(&theme.accent_text),
+            theme_positive: QString::from(&theme.positive),
+            theme_negative: QString::from(&theme.negative),
+            theme_warning: QString::from(&theme.warning),
             emitter: None,
             receiver: None,
             telemetry_running: Arc::new(AtomicBool::new(false)),
