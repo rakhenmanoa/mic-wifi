@@ -1,5 +1,5 @@
 use crate::protocol::{
-    encode_audio_into, encode_packet, decode_packet, Packet, AUDIO_SAMPLE_RATE,
+    decode_packet, encode_audio_into, encode_packet, is_newer_sequence, Packet, AUDIO_SAMPLE_RATE,
     MAX_AUDIO_SAMPLES_PER_PACKET,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -11,7 +11,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
 /// PREBUFFER (20 ms) : échantillons en réserve avant de (re)prendre la lecture,
@@ -79,6 +79,9 @@ pub struct ReceiverState {
     pub alarm_volume_bits: AtomicU32,
     pub rx_level_bits: AtomicU32,
     pub rx_packets: AtomicU64,
+    /// Sample rate announced by the latest audio packet (Hz), used by the
+    /// playback thread so a peer sending a different rate still sounds right.
+    pub input_rate: AtomicU32,
 }
 
 impl ReceiverState {
@@ -89,6 +92,7 @@ impl ReceiverState {
             alarm_volume_bits: AtomicU32::new(alarm_volume.clamp(0.0, 1.0).to_bits()),
             rx_level_bits: AtomicU32::new(0.0_f32.to_bits()),
             rx_packets: AtomicU64::new(0),
+            input_rate: AtomicU32::new(AUDIO_SAMPLE_RATE),
         })
     }
 
@@ -138,6 +142,55 @@ pub fn send_control_packet(target_ip: &str, port: u16, packet: &Packet) -> Resul
         .send_to(&bytes, addr)
         .map_err(|e| format!("Erreur envoi UDP: {e}"))?;
     Ok(())
+}
+
+/// Sends a UDP `Ping` to `target_ip:port` and waits up to `timeout` for the
+/// matching `Pong`, returning the measured round-trip time.
+///
+/// Unlike [`send_control_packet`], this reports whether the peer actually
+/// answered instead of assuming the datagram reached it, so the UI can show
+/// the latency or a real "no answer" error.
+pub fn ping_target(target_ip: &str, port: u16, timeout: Duration) -> Result<Duration, String> {
+    let addr: SocketAddr = format!("{}:{}", target_ip.trim(), port)
+        .parse()
+        .map_err(|e| format!("Adresse cible invalide: {e}"))?;
+    let socket = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("Erreur socket UDP: {e}"))?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(|e| format!("Configuration timeout UDP impossible: {e}"))?;
+
+    let sent_at = now_millis();
+    let bytes = encode_packet(&Packet::Ping {
+        timestamp_ms: sent_at,
+    });
+    socket
+        .send_to(&bytes, addr)
+        .map_err(|e| format!("Erreur envoi UDP: {e}"))?;
+
+    let started = Instant::now();
+    let mut buf = [0u8; 64];
+    loop {
+        match socket.recv_from(&mut buf) {
+            Ok((len, _)) => {
+                if let Some(Packet::Pong { timestamp_ms }) = decode_packet(&buf[..len]) {
+                    if timestamp_ms == sent_at {
+                        return Ok(started.elapsed());
+                    }
+                }
+                // Datagramme sans rapport : on continue d'attendre le Pong.
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Err(format!(
+                    "Aucune réponse de {addr} après {} ms (IP, port ou pare-feu ?)",
+                    timeout.as_millis()
+                ));
+            }
+            Err(e) => return Err(format!("Erreur réception UDP: {e}")),
+        }
+    }
 }
 
 pub fn now_millis() -> u64 {
@@ -263,9 +316,12 @@ pub fn start_emitter(
                 cfg,
                 {
                     let process = Arc::clone(&process_shared);
+                    let mut mono: Vec<f32> = Vec::with_capacity(2048);
                     move |data: &[f32], _| {
-                        let mono = downmix_f32(data, channels);
-                        (*process.lock().unwrap())(&mono);
+                        downmix_f32_into(data, channels, &mut mono);
+                        if let Ok(mut process) = process.lock() {
+                            process(&mono);
+                        }
                     }
                 },
                 err_fn,
@@ -275,9 +331,12 @@ pub fn start_emitter(
                 cfg,
                 {
                     let process = Arc::clone(&process_shared);
+                    let mut mono: Vec<f32> = Vec::with_capacity(2048);
                     move |data: &[i16], _| {
-                        let mono = downmix_i16(data, channels);
-                        (*process.lock().unwrap())(&mono);
+                        downmix_i16_into(data, channels, &mut mono);
+                        if let Ok(mut process) = process.lock() {
+                            process(&mono);
+                        }
                     }
                 },
                 err_fn,
@@ -287,9 +346,12 @@ pub fn start_emitter(
                 cfg,
                 {
                     let process = Arc::clone(&process_shared);
+                    let mut mono: Vec<f32> = Vec::with_capacity(2048);
                     move |data: &[u16], _| {
-                        let mono = downmix_u16(data, channels);
-                        (*process.lock().unwrap())(&mono);
+                        downmix_u16_into(data, channels, &mut mono);
+                        if let Ok(mut process) = process.lock() {
+                            process(&mono);
+                        }
                     }
                 },
                 err_fn,
@@ -367,16 +429,22 @@ where
     let mut next_sample: f32 = 0.0;
     let mut siren_phase: f32 = 0.0;
     let mut siren_lfo_phase: f32 = 0.0;
-    let step = AUDIO_SAMPLE_RATE as f64 / out_rate as f64;
     // Pré-tampon armé : la voix ne démarre qu'avec PREBUFFER échantillons en réserve.
     let mut buffer_started = false;
 
-    let mut fill_mono = move |out_len: usize, out_mono: &mut Vec<f32>| {
+    let fill_mono = move |out_len: usize, out_mono: &mut Vec<f32>| {
         out_mono.clear();
         out_mono.reserve(out_len);
 
         let alarm_on = out_state.alarm_active.load(Ordering::Relaxed);
         let alarm_vol = f32::from_bits(out_state.alarm_volume_bits.load(Ordering::Relaxed));
+        // Le débit d'entrée peut changer d'un émetteur à l'autre : on le relit
+        // à chaque remplissage au lieu de supposer 16 kHz en dur.
+        let in_rate = out_state
+            .input_rate
+            .load(Ordering::Relaxed)
+            .clamp(8_000, 96_000);
+        let step = in_rate as f64 / out_rate as f64;
         let mut sum_sq = 0.0_f64;
 
         // Après une rafale Wi-Fi, on supprime le plus ancien pour rester en
@@ -514,13 +582,30 @@ where
     let udp_state = Arc::clone(&state);
     let udp_thread = thread::spawn(move || {
         let mut buf = [0u8; 2048];
+        // Dernier numéro de séquence audio accepté : un paquet retardé ou
+        // dupliqué (réseau Wi-Fi) est ignoré pour ne pas casser la voix.
+        // `seq == 0` marque un redémarrage de l'émetteur.
+        let mut last_seq: Option<u32> = None;
         while udp_state.running.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
                 Ok((len, src)) => {
                     if let Some(pkt) = decode_packet(&buf[..len]) {
                         udp_state.rx_packets.fetch_add(1, Ordering::Relaxed);
                         match pkt {
-                            Packet::Audio { samples, .. } => {
+                            Packet::Audio {
+                                seq,
+                                sample_rate,
+                                samples,
+                            } => {
+                                let fresh = last_seq
+                                    .is_none_or(|prev| seq == 0 || is_newer_sequence(seq, prev));
+                                if !fresh {
+                                    continue;
+                                }
+                                last_seq = Some(seq);
+                                if (8_000..=96_000).contains(&sample_rate) {
+                                    udp_state.input_rate.store(sample_rate, Ordering::Relaxed);
+                                }
                                 // Le fil de lecture gère lui-même la gigue
                                 // (pré-tampon + écrêtage au-delà de 80 ms).
                                 let _ = prod.push_slice(&samples);
@@ -557,32 +642,71 @@ where
     })
 }
 
-fn downmix_f32(data: &[f32], channels: usize) -> Vec<f32> {
+// Downmixing writes into a caller-owned scratch buffer so the real-time audio
+// callback never allocates.
+fn downmix_f32_into(data: &[f32], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     if channels == 1 {
-        return data.to_vec();
+        out.extend_from_slice(data);
+        return;
     }
     let inv = 1.0 / channels as f32;
-    data.chunks_exact(channels)
-        .map(|frame| frame.iter().copied().sum::<f32>() * inv)
-        .collect()
+    out.extend(
+        data.chunks_exact(channels)
+            .map(|frame| frame.iter().copied().sum::<f32>() * inv),
+    );
 }
 
-fn downmix_i16(data: &[i16], channels: usize) -> Vec<f32> {
+fn downmix_i16_into(data: &[i16], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let scale = 1.0 / (i16::MAX as f32 * channels as f32);
-    data.chunks_exact(channels)
-        .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() * scale)
-        .collect()
+    out.extend(
+        data.chunks_exact(channels)
+            .map(|frame| frame.iter().map(|&s| s as f32).sum::<f32>() * scale),
+    );
 }
 
-fn downmix_u16(data: &[u16], channels: usize) -> Vec<f32> {
+fn downmix_u16_into(data: &[u16], channels: usize, out: &mut Vec<f32>) {
+    out.clear();
     let inv_channels = 1.0 / channels as f32;
-    data.chunks_exact(channels)
-        .map(|frame| {
-            let sum: f32 = frame
-                .iter()
-                .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
-                .sum();
-            sum * inv_channels
-        })
-        .collect()
+    out.extend(data.chunks_exact(channels).map(|frame| {
+        let sum: f32 = frame
+            .iter()
+            .map(|&s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0)
+            .sum();
+        sum * inv_channels
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ping_reports_round_trip_time() {
+        let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = responder.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let (len, src) = responder.recv_from(&mut buf).unwrap();
+            let Some(Packet::Ping { timestamp_ms }) = decode_packet(&buf[..len]) else {
+                panic!("expected a Ping packet");
+            };
+            let pong = encode_packet(&Packet::Pong { timestamp_ms });
+            responder.send_to(&pong, src).unwrap();
+        });
+
+        let rtt = ping_target("127.0.0.1", port, Duration::from_millis(500)).unwrap();
+        assert!(rtt < Duration::from_millis(500), "rtt trop élevé: {rtt:?}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn ping_times_out_when_peer_does_not_answer() {
+        // Socket lié mais silencieux : le datagramme est accepté, aucun Pong.
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let err = ping_target("127.0.0.1", port, Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("Aucune réponse"), "message inattendu: {err}");
+    }
 }

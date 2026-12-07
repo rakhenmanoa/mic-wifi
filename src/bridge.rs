@@ -61,7 +61,7 @@ pub mod qobject {
 }
 
 use crate::audio::{
-    now_millis, send_control_packet, start_emitter, start_receiver, EmitterHandle, ReceiverHandle,
+    ping_target, send_control_packet, start_emitter, start_receiver, EmitterHandle, ReceiverHandle,
 };
 use crate::protocol::{detect_local_ip, Packet, DEFAULT_UDP_PORT};
 use cxx_qt::{CxxQtType, Threading};
@@ -71,6 +71,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+/// How long we wait for the peer to answer a Ping.
+const PING_TIMEOUT: Duration = Duration::from_millis(800);
 
 pub struct WirelessMicControllerRust {
     local_ip: QString,
@@ -93,6 +96,7 @@ pub struct WirelessMicControllerRust {
     emitter: Option<EmitterHandle>,
     receiver: Option<ReceiverHandle>,
     telemetry_running: Arc<AtomicBool>,
+    ping_in_flight: AtomicBool,
 }
 
 impl Default for WirelessMicControllerRust {
@@ -118,6 +122,7 @@ impl Default for WirelessMicControllerRust {
             emitter: None,
             receiver: None,
             telemetry_running: Arc::new(AtomicBool::new(false)),
+            ping_in_flight: AtomicBool::new(false),
         }
     }
 }
@@ -284,19 +289,36 @@ impl qobject::WirelessMicController {
     pub fn send_ping(mut self: Pin<&mut Self>) {
         let target = self.target_ip().to_string();
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
-        let pkt = Packet::Ping {
-            timestamp_ms: now_millis(),
-        };
-        match send_control_packet(&target, port, &pkt) {
-            Ok(()) => {
-                self.as_mut().set_status_text(QString::from(&format!(
-                    "Ping UDP envoyé vers {target}:{port}"
-                )));
-            }
-            Err(err) => {
-                self.as_mut().set_status_text(QString::from(&err));
-            }
+
+        // Un seul ping à la fois, et jamais sur le fil Qt : l'attente du Pong
+        // peut durer jusqu'à PING_TIMEOUT.
+        if self.rust().ping_in_flight.swap(true, Ordering::SeqCst) {
+            self.as_mut()
+                .set_status_text(QString::from("Ping déjà en cours…"));
+            return;
         }
+
+        let qt_thread = self.qt_thread();
+        self.as_mut()
+            .set_status_text(QString::from(&format!("Ping vers {target}:{port}…")));
+
+        thread::spawn(move || {
+            let result = ping_target(&target, port, PING_TIMEOUT);
+            let _ = qt_thread.queue(move |mut qobj| {
+                qobj.as_mut()
+                    .rust_mut()
+                    .ping_in_flight
+                    .store(false, Ordering::SeqCst);
+                let message = match result {
+                    Ok(rtt) => format!(
+                        "Réponse de {target}:{port} en {} ms",
+                        rtt.as_millis().max(1)
+                    ),
+                    Err(err) => err,
+                };
+                qobj.as_mut().set_status_text(QString::from(&message));
+            });
+        });
     }
 
     fn ensure_telemetry_thread(self: Pin<&mut Self>) {

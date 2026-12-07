@@ -127,6 +127,14 @@ pub fn decode_packet(data: &[u8]) -> Option<Packet> {
     }
 }
 
+/// Returns `true` when `candidate` is a newer audio sequence number than
+/// `previous`. The comparison is wraparound-aware (`u32` wraps after ~74 h at
+/// 50 packets/s) and treats the old or duplicate sequence numbers as stale.
+pub fn is_newer_sequence(candidate: u32, previous: u32) -> bool {
+    let delta = candidate.wrapping_sub(previous);
+    delta != 0 && delta < u32::MAX / 2
+}
+
 /// Best-effort local LAN IP discovery without transmitting any network traffic.
 pub fn detect_local_ip() -> String {
     if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
@@ -168,6 +176,18 @@ mod tests {
             timestamp_ms: 987654321,
         };
         assert_eq!(decode_packet(&encode_packet(&pong)), Some(pong));
+    }
+
+    #[test]
+    fn sequence_ordering_ignores_stale_and_duplicate_frames() {
+        assert!(is_newer_sequence(1, 0));
+        assert!(is_newer_sequence(42, 41));
+        assert!(!is_newer_sequence(41, 41));
+        assert!(!is_newer_sequence(40, 41));
+        // Wraparound: 0 follows u32::MAX.
+        assert!(is_newer_sequence(0, u32::MAX));
+        assert!(is_newer_sequence(2, u32::MAX - 1));
+        assert!(!is_newer_sequence(u32::MAX - 1, 2));
     }
 
     #[test]
