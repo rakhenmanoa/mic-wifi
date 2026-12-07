@@ -859,415 +859,430 @@ ApplicationWindow {
                 }
             }
 
-            // ONGLET 0 : MICRO KARAOKÉ MOBILE
-            Card {
-                visible: root.mobileTab === 0
+            // Zone défilante : sur un téléphone le contenu dépasse souvent la
+            // hauteur visible, donc chaque onglet défile indépendamment.
+            Flickable {
+                id: mobileFlick
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                padding: 16
-                spacing: 14
-                active: ctrl.emitter_running
-                accent: "#38bdf8"
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    Label {
-                        text: ctrl.target_ip + ":" + ctrl.udp_port
-                        color: "#94a3b8"
-                        font.pixelSize: 13
-                        elide: Text.ElideMiddle
-                        Layout.fillWidth: true
-                    }
-                    Chip {
-                        label: ctrl.ping_in_flight ? "…" : (ctrl.ping_ms >= 0 ? ctrl.ping_ms + " ms" : "—")
-                        tone: root.pingTone(ctrl.ping_ms)
-                    }
-                    VButton {
-                        variant: "ghost"
-                        fontSize: 12
-                        implicitHeight: 34
-                        text: "Config"
-                        onClicked: root.mobileTab = 2
-                    }
-                }
-
-                // Activation micro + mode continu / PTT
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-
-                    VButton {
-                        Layout.fillWidth: true
-                        implicitHeight: 50
-                        fontSize: 14
-                        variant: ctrl.emitter_running ? "danger" : "primary"
-                        text: ctrl.emitter_running ? "Couper Micro" : "Activer Micro"
-                        onClicked: ctrl.toggle_emitter()
-                    }
-
-                    VButton {
-                        Layout.fillWidth: true
-                        implicitHeight: 50
-                        fontSize: 12
-                        variant: ctrl.push_to_talk_mode ? "primary" : "success"
-                        text: ctrl.push_to_talk_mode ? "Push-to-Talk" : "Continu"
-                        onClicked: ctrl.set_push_to_talk(!ctrl.push_to_talk_mode)
-                    }
-                }
-
-                // Grand bouton tactile central de micro Karaoké
-                Item {
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    Layout.minimumHeight: 150
-
-                    Rectangle {
-                        id: micPad
-                        anchors.centerIn: parent
-                        width: Math.min(parent.width, parent.height) * 0.9
-                        height: width
-                        radius: width / 2
-                        opacity: ctrl.emitter_running ? 1.0 : 0.4
-                        color: {
-                            if (!ctrl.emitter_running) return "#334155"
-                            if (!ctrl.push_to_talk_mode || ctrl.ptt_pressed) return "#16a34a"
-                            return "#1d4ed8"
-                        }
-                        border.color: (ctrl.emitter_running && (!ctrl.push_to_talk_mode || ctrl.ptt_pressed))
-                                      ? "#86efac" : "#60a5fa"
-                        border.width: 4 + Math.min(1, ctrl.mic_level) * 10
-
-                        Behavior on color { ColorAnimation { duration: 100 } }
-
-                        ColumnLayout {
-                            anchors.centerIn: parent
-                            width: parent.width * 0.78
-                            spacing: 6
-
-                            Label {
-                                Layout.fillWidth: true
-                                horizontalAlignment: Text.AlignHCenter
-                                wrapMode: Text.WordWrap
-                                text: {
-                                    if (!ctrl.emitter_running) return "MICRO ARRÊTÉ"
-                                    if (!ctrl.push_to_talk_mode) return "CHANT EN DIRECT"
-                                    return ctrl.ptt_pressed ? "EN ÉMISSION…" : "MAINTENIR POUR CHANTER"
-                                }
-                                color: "#ffffff"
-                                font.bold: true
-                                font.pixelSize: 17
-                            }
-
-                            Label {
-                                Layout.fillWidth: true
-                                horizontalAlignment: Text.AlignHCenter
-                                text: ctrl.emitter_running
-                                      ? (ctrl.push_to_talk_mode ? "Appuyez et maintenez" : "Micro ouvert en continu")
-                                      : "Appuyez sur Activer Micro"
-                                color: "#e2e8f0"
-                                font.pixelSize: 12
-                            }
-                        }
-
-                        MouseArea {
-                            anchors.fill: parent
-                            enabled: ctrl.emitter_running && ctrl.push_to_talk_mode
-                            onPressed: ctrl.set_ptt_pressed_state(true)
-                            onReleased: ctrl.set_ptt_pressed_state(false)
-                            onCanceled: ctrl.set_ptt_pressed_state(false)
-                        }
-                    }
-                }
-
-                // VU-mètre large tactile
-                LevelMeter {
-                    Layout.fillWidth: true
-                    height: 18
-                    level: ctrl.mic_level
-                    barColor: root.micColor(ctrl.mic_level)
-                }
-
-                // Gain micro tactile
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-                    Label {
-                        text: "Gain"
-                        color: "#94a3b8"
-                        font.pixelSize: 13
-                    }
-                    VSlider {
-                        Layout.fillWidth: true
-                        from: 0.2
-                        to: 3.0
-                        stepSize: 0.1
-                        value: ctrl.mic_gain
-                        onMoved: ctrl.set_gain(value)
-                    }
-                    Label {
-                        text: ctrl.mic_gain.toFixed(1) + "×"
-                        color: "#e2e8f0"
-                        font.pixelSize: 13
-                        horizontalAlignment: Text.AlignRight
-                        Layout.preferredWidth: 36
-                    }
-                }
-
-                // Gros bouton Alarme / Sirène
-                VButton {
-                    Layout.fillWidth: true
-                    implicitHeight: 54
-                    fontSize: 14
-                    variant: ctrl.remote_alarm_sent ? "danger" : "warning"
-                    text: ctrl.remote_alarm_sent
-                          ? "COUPER L'ALARME DISTANTE"
-                          : "SIRÈNE / ALARME DISTANTE"
-                    onClicked: ctrl.toggle_remote_alarm()
-                }
-            }
-
-            // ONGLET 1 : RÉCEPTEUR / HAUT-PARLEUR MOBILE
-            Card {
-                visible: root.mobileTab === 1
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                padding: 16
-                spacing: 16
-                active: ctrl.receiver_running
-                accent: "#22c55e"
-
-                Label {
-                    text: "Récepteur audio & sirène"
-                    font.pixelSize: 17
-                    font.bold: true
-                    color: "#4ade80"
-                }
-
-                Label {
-                    Layout.fillWidth: true
-                    wrapMode: Text.WordWrap
-                    color: "#94a3b8"
-                    font.pixelSize: 13
-                    lineHeight: 1.25
-                    text: "Activez ce mode si cet appareil sert d'enceinte / récepteur sur le port UDP "
-                          + ctrl.udp_port + "."
-                }
-
-                VButton {
-                    Layout.fillWidth: true
-                    implicitHeight: 54
-                    fontSize: 15
-                    variant: ctrl.receiver_running ? "danger" : "success"
-                    text: ctrl.receiver_running ? "Arrêter l'Écoute" : "Démarrer l'Écoute"
-                    onClicked: ctrl.toggle_receiver()
-                }
+                contentWidth: width
+                contentHeight: mobileStack.implicitHeight
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                flickableDirection: Flickable.VerticalFlick
 
                 ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
-                    RowLayout {
+                    id: mobileStack
+                    width: mobileFlick.width
+                    spacing: 12
+
+                    // ONGLET 0 : MICRO KARAOKÉ MOBILE
+                    Card {
+                        visible: root.mobileTab === 0
                         Layout.fillWidth: true
-                        Label {
-                            text: "Niveau de sortie"
-                            color: "#94a3b8"
-                            font.pixelSize: 13
-                        }
-                        Item { Layout.fillWidth: true }
-                        Label {
-                            text: Math.round(Math.min(1, ctrl.rx_level) * 100) + " %"
-                            color: "#cbd5e1"
-                            font.pixelSize: 12
-                        }
-                    }
-                    LevelMeter {
-                        Layout.fillWidth: true
-                        height: 18
-                        level: ctrl.rx_level
-                        barColor: ctrl.alarm_active ? "#ef4444" : "#38bdf8"
-                    }
-                }
+                        Layout.preferredHeight: Math.max(implicitHeight, mobileFlick.height)
+                        padding: 16
+                        spacing: 14
+                        active: ctrl.emitter_running
+                        accent: "#38bdf8"
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-                    Label {
-                        text: "Sirène"
-                        color: "#94a3b8"
-                        font.pixelSize: 13
-                    }
-                    VSlider {
-                        Layout.fillWidth: true
-                        from: 0.0
-                        to: 1.0
-                        stepSize: 0.05
-                        value: ctrl.alarm_volume
-                        onMoved: ctrl.set_siren_volume(value)
-                    }
-                    Label {
-                        text: Math.round(ctrl.alarm_volume * 100) + " %"
-                        color: "#e2e8f0"
-                        font.pixelSize: 13
-                        horizontalAlignment: Text.AlignRight
-                        Layout.preferredWidth: 40
-                    }
-                }
-
-                VButton {
-                    Layout.fillWidth: true
-                    implicitHeight: 48
-                    variant: ctrl.alarm_active ? "danger" : "neutral"
-                    text: ctrl.alarm_active ? "Couper la sirène locale" : "Tester la sirène locale"
-                    enabled: ctrl.receiver_running
-                    onClicked: ctrl.test_local_siren()
-                }
-
-                Item { Layout.fillHeight: true }
-            }
-
-            // ONGLET 2 : RÉSEAU & RÉGLAGES MOBILE
-            Card {
-                visible: root.mobileTab === 2
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                padding: 16
-                spacing: 14
-
-                Label {
-                    text: "Connexion réseau Wi-Fi / UDP"
-                    font.pixelSize: 17
-                    font.bold: true
-                    color: "#f8fafc"
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    height: 52
-                    radius: 10
-                    color: "#0b1220"
-                    border.color: "#334155"
-
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.margins: 12
-                        Label {
-                            text: "Mon IP locale"
-                            color: "#94a3b8"
-                            font.pixelSize: 13
-                        }
-                        Item { Layout.fillWidth: true }
-                        Label {
-                            text: ctrl.local_ip
-                            color: "#38bdf8"
-                            font.bold: true
-                            font.pixelSize: 14
-                        }
-                    }
-                }
-
-                Label {
-                    text: "Adresse IP du récepteur (PC / enceinte)"
-                    color: "#94a3b8"
-                    font.pixelSize: 13
-                }
-
-                VField {
-                    id: mobileTargetIpField
-                    Layout.fillWidth: true
-                    height: 46
-                    font.pixelSize: 15
-                    text: ctrl.target_ip
-                    enabled: !ctrl.emitter_running
-                    placeholderText: "ex : 192.168.1.50"
-                    onTextEdited: ctrl.target_ip = text
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-                    Label {
-                        text: "Port UDP"
-                        color: "#94a3b8"
-                        font.pixelSize: 13
-                    }
-                    VField {
-                        id: mobilePortField
-                        Layout.fillWidth: true
-                        height: 46
-                        font.pixelSize: 15
-                        text: ctrl.udp_port.toString()
-                        enabled: !ctrl.emitter_running && !ctrl.receiver_running
-                        horizontalAlignment: TextInput.AlignHCenter
-                        validator: IntValidator { bottom: 1024; top: 65535 }
-                        onEditingFinished: {
-                            const val = parseInt(text)
-                            if (!isNaN(val) && val >= 1024 && val <= 65535) {
-                                ctrl.udp_port = val
-                                text = val.toString()
-                            } else {
-                                text = ctrl.udp_port.toString()
-                            }
-                        }
-                    }
-                }
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    VButton {
-                        Layout.fillWidth: true
-                        implicitHeight: 46
-                        fontSize: 13
-                        variant: "ghost"
-                        text: ctrl.ping_in_flight ? "Test en cours…" : "Tester la connexion"
-                        enabled: !ctrl.ping_in_flight
-                        onClicked: ctrl.send_ping()
-                    }
-                    Chip {
-                        implicitHeight: 30
-                        label: ctrl.ping_in_flight
-                               ? "…"
-                               : (ctrl.ping_ms >= 0 ? ctrl.ping_ms + " ms" : "—")
-                        tone: root.pingTone(ctrl.ping_ms)
-                    }
-                }
-
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: 74
-                    radius: 10
-                    color: "#0b1220"
-                    border.color: "#334155"
-
-                    ColumnLayout {
-                        anchors.fill: parent
-                        anchors.margins: 12
-                        spacing: 6
-                        Label {
-                            text: "TÉLÉMÉTRIE UDP"
-                            color: "#94a3b8"
-                            font.bold: true
-                            font.pixelSize: 11
-                            font.letterSpacing: 0.8
-                        }
                         RowLayout {
                             Layout.fillWidth: true
+                            spacing: 8
                             Label {
-                                text: "TX " + ctrl.tx_packets
-                                color: "#e2e8f0"
+                                text: ctrl.target_ip + ":" + ctrl.udp_port
+                                color: "#94a3b8"
+                                font.pixelSize: 13
+                                elide: Text.ElideMiddle
+                                Layout.fillWidth: true
+                            }
+                            Chip {
+                                label: ctrl.ping_in_flight ? "…" : (ctrl.ping_ms >= 0 ? ctrl.ping_ms + " ms" : "—")
+                                tone: root.pingTone(ctrl.ping_ms)
+                            }
+                            VButton {
+                                variant: "ghost"
+                                fontSize: 12
+                                implicitHeight: 34
+                                text: "Config"
+                                onClicked: root.mobileTab = 2
+                            }
+                        }
+
+                        // Activation micro + mode continu / PTT
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+
+                            VButton {
+                                Layout.fillWidth: true
+                                implicitHeight: 50
+                                fontSize: 14
+                                variant: ctrl.emitter_running ? "danger" : "primary"
+                                text: ctrl.emitter_running ? "Couper Micro" : "Activer Micro"
+                                onClicked: ctrl.toggle_emitter()
+                            }
+
+                            VButton {
+                                Layout.fillWidth: true
+                                implicitHeight: 50
+                                fontSize: 12
+                                variant: ctrl.push_to_talk_mode ? "primary" : "success"
+                                text: ctrl.push_to_talk_mode ? "Push-to-Talk" : "Continu"
+                                onClicked: ctrl.set_push_to_talk(!ctrl.push_to_talk_mode)
+                            }
+                        }
+
+                        // Grand bouton tactile central de micro Karaoké
+                        Item {
+                            Layout.fillWidth: true
+                            implicitHeight: 210
+                            Layout.minimumHeight: 150
+
+                            Rectangle {
+                                id: micPad
+                                anchors.centerIn: parent
+                                width: Math.min(parent.width, parent.height) * 0.9
+                                height: width
+                                radius: width / 2
+                                opacity: ctrl.emitter_running ? 1.0 : 0.4
+                                color: {
+                                    if (!ctrl.emitter_running) return "#334155"
+                                    if (!ctrl.push_to_talk_mode || ctrl.ptt_pressed) return "#16a34a"
+                                    return "#1d4ed8"
+                                }
+                                border.color: (ctrl.emitter_running && (!ctrl.push_to_talk_mode || ctrl.ptt_pressed))
+                                              ? "#86efac" : "#60a5fa"
+                                border.width: 4 + Math.min(1, ctrl.mic_level) * 10
+
+                                Behavior on color { ColorAnimation { duration: 100 } }
+
+                                ColumnLayout {
+                                    anchors.centerIn: parent
+                                    width: parent.width * 0.78
+                                    spacing: 6
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        wrapMode: Text.WordWrap
+                                        text: {
+                                            if (!ctrl.emitter_running) return "MICRO ARRÊTÉ"
+                                            if (!ctrl.push_to_talk_mode) return "CHANT EN DIRECT"
+                                            return ctrl.ptt_pressed ? "EN ÉMISSION…" : "MAINTENIR POUR CHANTER"
+                                        }
+                                        color: "#ffffff"
+                                        font.bold: true
+                                        font.pixelSize: 17
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: ctrl.emitter_running
+                                              ? (ctrl.push_to_talk_mode ? "Appuyez et maintenez" : "Micro ouvert en continu")
+                                              : "Appuyez sur Activer Micro"
+                                        color: "#e2e8f0"
+                                        font.pixelSize: 12
+                                    }
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    enabled: ctrl.emitter_running && ctrl.push_to_talk_mode
+                                    onPressed: ctrl.set_ptt_pressed_state(true)
+                                    onReleased: ctrl.set_ptt_pressed_state(false)
+                                    onCanceled: ctrl.set_ptt_pressed_state(false)
+                                }
+                            }
+                        }
+
+                        // VU-mètre large tactile
+                        LevelMeter {
+                            Layout.fillWidth: true
+                            height: 18
+                            level: ctrl.mic_level
+                            barColor: root.micColor(ctrl.mic_level)
+                        }
+
+                        // Gain micro tactile
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            Label {
+                                text: "Gain"
+                                color: "#94a3b8"
                                 font.pixelSize: 13
                             }
-                            Item { Layout.fillWidth: true }
+                            VSlider {
+                                Layout.fillWidth: true
+                                from: 0.2
+                                to: 3.0
+                                stepSize: 0.1
+                                value: ctrl.mic_gain
+                                onMoved: ctrl.set_gain(value)
+                            }
                             Label {
-                                text: "RX " + ctrl.rx_packets
+                                text: ctrl.mic_gain.toFixed(1) + "×"
                                 color: "#e2e8f0"
                                 font.pixelSize: 13
+                                horizontalAlignment: Text.AlignRight
+                                Layout.preferredWidth: 36
+                            }
+                        }
+
+                        // Gros bouton Alarme / Sirène
+                        VButton {
+                            Layout.fillWidth: true
+                            implicitHeight: 54
+                            fontSize: 14
+                            variant: ctrl.remote_alarm_sent ? "danger" : "warning"
+                            text: ctrl.remote_alarm_sent
+                                  ? "COUPER L'ALARME DISTANTE"
+                                  : "SIRÈNE / ALARME DISTANTE"
+                            onClicked: ctrl.toggle_remote_alarm()
+                        }
+                    }
+
+                    // ONGLET 1 : RÉCEPTEUR / HAUT-PARLEUR MOBILE
+                    Card {
+                        visible: root.mobileTab === 1
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.max(implicitHeight, mobileFlick.height)
+                        padding: 16
+                        spacing: 16
+                        active: ctrl.receiver_running
+                        accent: "#22c55e"
+
+                        Label {
+                            text: "Récepteur audio & sirène"
+                            font.pixelSize: 17
+                            font.bold: true
+                            color: "#4ade80"
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            wrapMode: Text.WordWrap
+                            color: "#94a3b8"
+                            font.pixelSize: 13
+                            lineHeight: 1.25
+                            text: "Activez ce mode si cet appareil sert d'enceinte / récepteur sur le port UDP "
+                                  + ctrl.udp_port + "."
+                        }
+
+                        VButton {
+                            Layout.fillWidth: true
+                            implicitHeight: 54
+                            fontSize: 15
+                            variant: ctrl.receiver_running ? "danger" : "success"
+                            text: ctrl.receiver_running ? "Arrêter l'Écoute" : "Démarrer l'Écoute"
+                            onClicked: ctrl.toggle_receiver()
+                        }
+
+                        ColumnLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Label {
+                                    text: "Niveau de sortie"
+                                    color: "#94a3b8"
+                                    font.pixelSize: 13
+                                }
+                                Item { Layout.fillWidth: true }
+                                Label {
+                                    text: Math.round(Math.min(1, ctrl.rx_level) * 100) + " %"
+                                    color: "#cbd5e1"
+                                    font.pixelSize: 12
+                                }
+                            }
+                            LevelMeter {
+                                Layout.fillWidth: true
+                                height: 18
+                                level: ctrl.rx_level
+                                barColor: ctrl.alarm_active ? "#ef4444" : "#38bdf8"
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            Label {
+                                text: "Sirène"
+                                color: "#94a3b8"
+                                font.pixelSize: 13
+                            }
+                            VSlider {
+                                Layout.fillWidth: true
+                                from: 0.0
+                                to: 1.0
+                                stepSize: 0.05
+                                value: ctrl.alarm_volume
+                                onMoved: ctrl.set_siren_volume(value)
+                            }
+                            Label {
+                                text: Math.round(ctrl.alarm_volume * 100) + " %"
+                                color: "#e2e8f0"
+                                font.pixelSize: 13
+                                horizontalAlignment: Text.AlignRight
+                                Layout.preferredWidth: 40
+                            }
+                        }
+
+                        VButton {
+                            Layout.fillWidth: true
+                            implicitHeight: 48
+                            variant: ctrl.alarm_active ? "danger" : "neutral"
+                            text: ctrl.alarm_active ? "Couper la sirène locale" : "Tester la sirène locale"
+                            enabled: ctrl.receiver_running
+                            onClicked: ctrl.test_local_siren()
+                        }
+                    }
+
+                    // ONGLET 2 : RÉSEAU & RÉGLAGES MOBILE
+                    Card {
+                        visible: root.mobileTab === 2
+                        Layout.fillWidth: true
+                        Layout.preferredHeight: Math.max(implicitHeight, mobileFlick.height)
+                        padding: 16
+                        spacing: 14
+
+                        Label {
+                            text: "Connexion réseau Wi-Fi / UDP"
+                            font.pixelSize: 17
+                            font.bold: true
+                            color: "#f8fafc"
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 52
+                            radius: 10
+                            color: "#0b1220"
+                            border.color: "#334155"
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.margins: 12
+                                Label {
+                                    text: "Mon IP locale"
+                                    color: "#94a3b8"
+                                    font.pixelSize: 13
+                                }
+                                Item { Layout.fillWidth: true }
+                                Label {
+                                    text: ctrl.local_ip
+                                    color: "#38bdf8"
+                                    font.bold: true
+                                    font.pixelSize: 14
+                                }
+                            }
+                        }
+
+                        Label {
+                            text: "Adresse IP du récepteur (PC / enceinte)"
+                            color: "#94a3b8"
+                            font.pixelSize: 13
+                        }
+
+                        VField {
+                            id: mobileTargetIpField
+                            Layout.fillWidth: true
+                            height: 46
+                            font.pixelSize: 15
+                            text: ctrl.target_ip
+                            enabled: !ctrl.emitter_running
+                            placeholderText: "ex : 192.168.1.50"
+                            onTextEdited: ctrl.target_ip = text
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            Label {
+                                text: "Port UDP"
+                                color: "#94a3b8"
+                                font.pixelSize: 13
+                            }
+                            VField {
+                                id: mobilePortField
+                                Layout.fillWidth: true
+                                height: 46
+                                font.pixelSize: 15
+                                text: ctrl.udp_port.toString()
+                                enabled: !ctrl.emitter_running && !ctrl.receiver_running
+                                horizontalAlignment: TextInput.AlignHCenter
+                                validator: IntValidator { bottom: 1024; top: 65535 }
+                                onEditingFinished: {
+                                    const val = parseInt(text)
+                                    if (!isNaN(val) && val >= 1024 && val <= 65535) {
+                                        ctrl.udp_port = val
+                                        text = val.toString()
+                                    } else {
+                                        text = ctrl.udp_port.toString()
+                                    }
+                                }
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            VButton {
+                                Layout.fillWidth: true
+                                implicitHeight: 46
+                                fontSize: 13
+                                variant: "ghost"
+                                text: ctrl.ping_in_flight ? "Test en cours…" : "Tester la connexion"
+                                enabled: !ctrl.ping_in_flight
+                                onClicked: ctrl.send_ping()
+                            }
+                            Chip {
+                                implicitHeight: 30
+                                label: ctrl.ping_in_flight
+                                       ? "…"
+                                       : (ctrl.ping_ms >= 0 ? ctrl.ping_ms + " ms" : "—")
+                                tone: root.pingTone(ctrl.ping_ms)
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: 74
+                            radius: 10
+                            color: "#0b1220"
+                            border.color: "#334155"
+
+                            ColumnLayout {
+                                anchors.fill: parent
+                                anchors.margins: 12
+                                spacing: 6
+                                Label {
+                                    text: "TÉLÉMÉTRIE UDP"
+                                    color: "#94a3b8"
+                                    font.bold: true
+                                    font.pixelSize: 11
+                                    font.letterSpacing: 0.8
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Label {
+                                        text: "TX " + ctrl.tx_packets
+                                        color: "#e2e8f0"
+                                        font.pixelSize: 13
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Label {
+                                        text: "RX " + ctrl.rx_packets
+                                        color: "#e2e8f0"
+                                        font.pixelSize: 13
+                                    }
+                                }
                             }
                         }
                     }
                 }
-
-                Item { Layout.fillHeight: true }
             }
         }
 
