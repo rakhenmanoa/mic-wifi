@@ -19,7 +19,7 @@ ApplicationWindow {
 
     // Option interface mobile : manuelle ou automatique si l'écran est étroit (téléphone)
     property bool manualMobileMode: false
-    readonly property bool isMobile: manualMobileMode || root.width < 660
+    readonly property bool isMobile: manualMobileMode || root.width < 540
     property int mobileTab: 0 // 0 = Micro Karaoké, 1 = Haut-parleur, 2 = Réseau
 
     function toggleInterfaceMode() {
@@ -27,7 +27,7 @@ ApplicationWindow {
         if (manualMobileMode && root.width >= 660) {
             root.width = 410
             root.height = 760
-        } else if (!manualMobileMode && root.width < 660) {
+        } else if (!manualMobileMode && root.width < 540) {
             root.width = 880
             root.height = 640
         }
