@@ -3,15 +3,24 @@ use crate::protocol::{
     MAX_AUDIO_SAMPLES_PER_PACKET,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, Stream, StreamConfig};
+use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 use std::f32::consts::TAU;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
+/// PREBUFFER (20 ms) : échantillons en réserve avant de (re)prendre la lecture,
+///                     pour masquer la gigue Wi-Fi sans crépitement.
+/// MAX (80 ms)       : au-delà, on supprime le plus ancien (rafale Wi-Fi) pour
+///                     rester en temps réel au lieu d'accumuler jusqu'à ~200 ms.
+/// La profondeur nominale se stabilise autour de 40 ms entre les deux seuils.
+pub const VOICE_PREBUFFER_SAMPLES: usize = 320;
+pub const VOICE_MAX_BUFFER_SAMPLES: usize = 1280;
 
 /// Shared telemetry and controls for the wireless mic emitter.
 pub struct EmitterState {
@@ -168,6 +177,13 @@ pub fn start_emitter(
     let channels = config.channels.max(1) as usize;
     let in_rate = config.sample_rate.0.max(8000);
 
+    if !matches!(
+        sample_format,
+        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+    ) {
+        return Err(format!("Format audio micro non supporté: {sample_format:?}"));
+    }
+
     let state = EmitterState::new(initial_gain);
     state.set_transmitting(initial_transmitting);
 
@@ -181,7 +197,7 @@ pub fn start_emitter(
     let mut pending_samples: Vec<i16> = Vec::with_capacity(MAX_AUDIO_SAMPLES_PER_PACKET * 2);
     let mut udp_buf: Vec<u8> = Vec::with_capacity(1024);
 
-    let mut process_mono = move |mono: &[f32]| {
+    let process_mono = move |mono: &[f32]| {
         if !state_cb.running.load(Ordering::Relaxed) {
             return;
         }
@@ -234,39 +250,63 @@ pub fn start_emitter(
         }
     };
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_input_stream(
-            &config,
-            move |data: &[f32], _| {
-                let mono = downmix_f32(data, channels);
-                process_mono(&mono);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_input_stream(
-            &config,
-            move |data: &[i16], _| {
-                let mono = downmix_i16(data, channels);
-                process_mono(&mono);
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_input_stream(
-            &config,
-            move |data: &[u16], _| {
-                let mono = downmix_u16(data, channels);
-                process_mono(&mono);
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(format!("Format audio micro non supporté: {other:?}"));
+    // Tampon matériel réduit (~10 ms à 48 kHz) avec repli automatique sur le
+    // défaut du système si le pilote refuse la taille demandée.
+    let mut fixed_cfg = config.clone();
+    fixed_cfg.buffer_size = BufferSize::Fixed(480);
+
+    let process_shared: Arc<Mutex<dyn FnMut(&[f32]) + Send>> = Arc::new(Mutex::new(process_mono));
+
+    let build_input = |cfg: &StreamConfig| -> Result<Stream, cpal::BuildStreamError> {
+        match sample_format {
+            SampleFormat::F32 => device.build_input_stream(
+                cfg,
+                {
+                    let process = Arc::clone(&process_shared);
+                    move |data: &[f32], _| {
+                        let mono = downmix_f32(data, channels);
+                        (*process.lock().unwrap())(&mono);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                cfg,
+                {
+                    let process = Arc::clone(&process_shared);
+                    move |data: &[i16], _| {
+                        let mono = downmix_i16(data, channels);
+                        (*process.lock().unwrap())(&mono);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_input_stream(
+                cfg,
+                {
+                    let process = Arc::clone(&process_shared);
+                    move |data: &[u16], _| {
+                        let mono = downmix_u16(data, channels);
+                        (*process.lock().unwrap())(&mono);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
         }
-    }
-    .map_err(|e| format!("Impossible d'ouvrir le flux micro: {e}"))?;
+    };
+
+    let stream = match build_input(&fixed_cfg) {
+        Ok(stream) => stream,
+        Err(_) => {
+            eprintln!("Taille de tampon micro fixe refusée, repli sur le défaut système");
+            build_input(&config)
+                .map_err(|e| format!("Impossible d'ouvrir le flux micro: {e}"))?
+        }
+    };
 
     stream
         .play()
@@ -306,6 +346,13 @@ where
     let channels = config.channels.max(1) as usize;
     let out_rate = config.sample_rate.0.max(8000);
 
+    if !matches!(
+        sample_format,
+        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+    ) {
+        return Err(format!("Format audio sortie non supporté: {sample_format:?}"));
+    }
+
     let state = ReceiverState::new(initial_alarm_volume);
     let rb = HeapRb::<i16>::new(AUDIO_SAMPLE_RATE as usize);
     let (mut prod, mut cons) = rb.split();
@@ -321,6 +368,8 @@ where
     let mut siren_phase: f32 = 0.0;
     let mut siren_lfo_phase: f32 = 0.0;
     let step = AUDIO_SAMPLE_RATE as f64 / out_rate as f64;
+    // Pré-tampon armé : la voix ne démarre qu'avec PREBUFFER échantillons en réserve.
+    let mut buffer_started = false;
 
     let mut fill_mono = move |out_len: usize, out_mono: &mut Vec<f32>| {
         out_mono.clear();
@@ -330,15 +379,31 @@ where
         let alarm_vol = f32::from_bits(out_state.alarm_volume_bits.load(Ordering::Relaxed));
         let mut sum_sq = 0.0_f64;
 
+        // Après une rafale Wi-Fi, on supprime le plus ancien pour rester en
+        // temps réel (la sirène, elle, n'est jamais supprimée).
+        while cons.occupied_len() > VOICE_MAX_BUFFER_SAMPLES {
+            let _ = cons.try_pop();
+        }
+        if buffer_started && cons.occupied_len() == 0 {
+            buffer_started = false; // sous-urne : on ré-amorce le pré-tampon
+        }
+        if !buffer_started && cons.occupied_len() >= VOICE_PREBUFFER_SAMPLES {
+            buffer_started = true;
+        }
+        let voice_ready = buffer_started;
+
         for _ in 0..out_len {
             resample_acc += step;
             while resample_acc >= 1.0 {
                 resample_acc -= 1.0;
                 current_sample = next_sample;
-                next_sample = cons
-                    .try_pop()
-                    .map(|s| s as f32 / i16::MAX as f32)
-                    .unwrap_or(0.0);
+                next_sample = if voice_ready {
+                    cons.try_pop()
+                        .map(|s| s as f32 / i16::MAX as f32)
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
             }
             let frac = resample_acc as f32;
             let voice = current_sample + (next_sample - current_sample) * frac;
@@ -368,53 +433,79 @@ where
             .store((rms * 2.2).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     };
 
-    let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
+    // Tampon matériel réduit (~10 ms à 48 kHz) avec repli automatique sur le
+    // défaut du système si le pilote refuse la taille demandée.
+    let mut fixed_cfg = config.clone();
+    fixed_cfg.buffer_size = BufferSize::Fixed(480);
 
-    let stream = match sample_format {
-        SampleFormat::F32 => device.build_output_stream(
-            &config,
-            move |data: &mut [f32], _| {
-                let frames = data.len() / channels;
-                fill_mono(frames, &mut scratch_mono);
-                for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
-                    let s = scratch_mono[i];
-                    frame.fill(s);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::I16 => device.build_output_stream(
-            &config,
-            move |data: &mut [i16], _| {
-                let frames = data.len() / channels;
-                fill_mono(frames, &mut scratch_mono);
-                for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
-                    let s = (scratch_mono[i] * i16::MAX as f32) as i16;
-                    frame.fill(s);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        SampleFormat::U16 => device.build_output_stream(
-            &config,
-            move |data: &mut [u16], _| {
-                let frames = data.len() / channels;
-                fill_mono(frames, &mut scratch_mono);
-                for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
-                    let s = ((scratch_mono[i] * 0.5 + 0.5) * u16::MAX as f32) as u16;
-                    frame.fill(s);
-                }
-            },
-            err_fn,
-            None,
-        ),
-        other => {
-            return Err(format!("Format audio sortie non supporté: {other:?}"));
+    let fill_shared: Arc<Mutex<dyn FnMut(usize, &mut Vec<f32>) + Send>> =
+        Arc::new(Mutex::new(fill_mono));
+
+    let build_output = |cfg: &StreamConfig| -> Result<Stream, cpal::BuildStreamError> {
+        match sample_format {
+            SampleFormat::F32 => device.build_output_stream(
+                cfg,
+                {
+                    let fill = Arc::clone(&fill_shared);
+                    let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
+                    move |data: &mut [f32], _| {
+                        let frames = data.len() / channels;
+                        (*fill.lock().unwrap())(frames, &mut scratch_mono);
+                        for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
+                            let s = scratch_mono[i];
+                            frame.fill(s);
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_output_stream(
+                cfg,
+                {
+                    let fill = Arc::clone(&fill_shared);
+                    let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
+                    move |data: &mut [i16], _| {
+                        let frames = data.len() / channels;
+                        (*fill.lock().unwrap())(frames, &mut scratch_mono);
+                        for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
+                            let s = (scratch_mono[i] * i16::MAX as f32) as i16;
+                            frame.fill(s);
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_output_stream(
+                cfg,
+                {
+                    let fill = Arc::clone(&fill_shared);
+                    let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
+                    move |data: &mut [u16], _| {
+                        let frames = data.len() / channels;
+                        (*fill.lock().unwrap())(frames, &mut scratch_mono);
+                        for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
+                            let s = ((scratch_mono[i] * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                            frame.fill(s);
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
         }
-    }
-    .map_err(|e| format!("Impossible d'ouvrir le flux audio sortie: {e}"))?;
+    };
+
+    let stream = match build_output(&fixed_cfg) {
+        Ok(stream) => stream,
+        Err(_) => {
+            eprintln!("Taille de tampon sortie fixe refusée, repli sur le défaut système");
+            build_output(&config)
+                .map_err(|e| format!("Impossible d'ouvrir le flux audio sortie: {e}"))?
+        }
+    };
 
     stream
         .play()
@@ -430,12 +521,9 @@ where
                         udp_state.rx_packets.fetch_add(1, Ordering::Relaxed);
                         match pkt {
                             Packet::Audio { samples, .. } => {
-                                // Keep latency bounded (~200 ms max buffered).
-                                if prod.occupied_len() > (AUDIO_SAMPLE_RATE as usize / 5) {
-                                    let _ = prod.push_slice(&samples[..samples.len().min(160)]);
-                                } else {
-                                    let _ = prod.push_slice(&samples);
-                                }
+                                // Le fil de lecture gère lui-même la gigue
+                                // (pré-tampon + écrêtage au-delà de 80 ms).
+                                let _ = prod.push_slice(&samples);
                             }
                             Packet::Alarm { active } => {
                                 let prev = udp_state.alarm_active.swap(active, Ordering::Relaxed);
