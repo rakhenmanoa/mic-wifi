@@ -14,13 +14,43 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
-/// PREBUFFER (20 ms) : échantillons en réserve avant de (re)prendre la lecture,
-///                     pour masquer la gigue Wi-Fi sans crépitement.
+/// PREBUFFER (10 ms) : réserve minimale avant de (re)prendre la lecture.
+///                     Si une sous-urne survient (gigue Wi-Fi), la cible monte
+///                     de 5 ms par incident jusqu'à 30 ms, puis redescend vers
+///                     la valeur minimale après 5 s de lecture stable.
 /// MAX (80 ms)       : au-delà, on supprime le plus ancien (rafale Wi-Fi) pour
-///                     rester en temps réel au lieu d'accumuler jusqu'à ~200 ms.
-/// La profondeur nominale se stabilise autour de 40 ms entre les deux seuils.
-pub const VOICE_PREBUFFER_SAMPLES: usize = 320;
+///                     rester en temps réel au lieu d'accumuler indéfiniment.
+pub const VOICE_PREBUFFER_SAMPLES: usize = 160;
+const VOICE_MAX_PREBUFFER_SAMPLES: usize = 480;
+const VOICE_PREBUFFER_STEP: usize = 80;
 pub const VOICE_MAX_BUFFER_SAMPLES: usize = 1280;
+
+/// Preferred hardware buffer (~5 ms at 48 kHz). If the driver refuses it, a
+/// ~10 ms buffer is tried before falling back to the system default.
+const PREFERRED_BUFFER_FRAMES: u32 = 240;
+const FALLBACK_BUFFER_FRAMES: u32 = 480;
+
+/// Builds an audio stream with the shortest hardware buffer the driver accepts.
+fn build_stream_with_fallback<F>(
+    base: &StreamConfig,
+    mut build: F,
+) -> Result<Stream, cpal::BuildStreamError>
+where
+    F: FnMut(&StreamConfig) -> Result<Stream, cpal::BuildStreamError>,
+{
+    for frames in [PREFERRED_BUFFER_FRAMES, FALLBACK_BUFFER_FRAMES] {
+        let mut cfg = base.clone();
+        cfg.buffer_size = BufferSize::Fixed(frames);
+        match build(&cfg) {
+            Ok(stream) => return Ok(stream),
+            Err(_) => {
+                eprintln!("Tampon audio fixe de {frames} échantillons refusé, taille suivante")
+            }
+        }
+    }
+    eprintln!("Tampons audio fixes refusés, repli sur le défaut système");
+    build(base)
+}
 
 /// Shared telemetry and controls for the wireless mic emitter.
 pub struct EmitterState {
@@ -303,11 +333,6 @@ pub fn start_emitter(
         }
     };
 
-    // Tampon matériel réduit (~10 ms à 48 kHz) avec repli automatique sur le
-    // défaut du système si le pilote refuse la taille demandée.
-    let mut fixed_cfg = config.clone();
-    fixed_cfg.buffer_size = BufferSize::Fixed(480);
-
     let process_shared: Arc<Mutex<dyn FnMut(&[f32]) + Send>> = Arc::new(Mutex::new(process_mono));
 
     let build_input = |cfg: &StreamConfig| -> Result<Stream, cpal::BuildStreamError> {
@@ -361,14 +386,8 @@ pub fn start_emitter(
         }
     };
 
-    let stream = match build_input(&fixed_cfg) {
-        Ok(stream) => stream,
-        Err(_) => {
-            eprintln!("Taille de tampon micro fixe refusée, repli sur le défaut système");
-            build_input(&config)
-                .map_err(|e| format!("Impossible d'ouvrir le flux micro: {e}"))?
-        }
-    };
+    let stream = build_stream_with_fallback(&config, build_input)
+        .map_err(|e| format!("Impossible d'ouvrir le flux micro: {e}"))?;
 
     stream
         .play()
@@ -429,7 +448,11 @@ where
     let mut next_sample: f32 = 0.0;
     let mut siren_phase: f32 = 0.0;
     let mut siren_lfo_phase: f32 = 0.0;
-    // Pré-tampon armé : la voix ne démarre qu'avec PREBUFFER échantillons en réserve.
+    // Pré-tampon adaptatif : démarre au minimum puis s'élargit si la gigue
+    // Wi-Fi provoque des sous-urnes, et redescend quand le réseau est stable.
+    let mut prebuffer_target = VOICE_PREBUFFER_SAMPLES;
+    let mut last_underrun: Option<Instant> = None;
+    let mut last_decay = Instant::now();
     let mut buffer_started = false;
 
     let fill_mono = move |out_len: usize, out_mono: &mut Vec<f32>| {
@@ -452,10 +475,25 @@ where
         while cons.occupied_len() > VOICE_MAX_BUFFER_SAMPLES {
             let _ = cons.try_pop();
         }
+        let now = Instant::now();
         if buffer_started && cons.occupied_len() == 0 {
-            buffer_started = false; // sous-urne : on ré-amorce le pré-tampon
+            // Sous-urne : on ré-arme et on élargit la réserve (5 ms par incident).
+            buffer_started = false;
+            prebuffer_target =
+                (prebuffer_target + VOICE_PREBUFFER_STEP).min(VOICE_MAX_PREBUFFER_SAMPLES);
+            last_underrun = Some(now);
+        } else if now.duration_since(last_decay) >= Duration::from_secs(5) {
+            // 5 s sans sous-urne : on redescend vers la latence minimale.
+            last_decay = now;
+            let stable =
+                last_underrun.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+            if stable {
+                prebuffer_target = prebuffer_target
+                    .saturating_sub(VOICE_PREBUFFER_STEP)
+                    .max(VOICE_PREBUFFER_SAMPLES);
+            }
         }
-        if !buffer_started && cons.occupied_len() >= VOICE_PREBUFFER_SAMPLES {
+        if !buffer_started && cons.occupied_len() >= prebuffer_target {
             buffer_started = true;
         }
         let voice_ready = buffer_started;
@@ -500,11 +538,6 @@ where
             .rx_level_bits
             .store((rms * 2.2).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     };
-
-    // Tampon matériel réduit (~10 ms à 48 kHz) avec repli automatique sur le
-    // défaut du système si le pilote refuse la taille demandée.
-    let mut fixed_cfg = config.clone();
-    fixed_cfg.buffer_size = BufferSize::Fixed(480);
 
     let fill_shared: Arc<Mutex<dyn FnMut(usize, &mut Vec<f32>) + Send>> =
         Arc::new(Mutex::new(fill_mono));
@@ -566,14 +599,8 @@ where
         }
     };
 
-    let stream = match build_output(&fixed_cfg) {
-        Ok(stream) => stream,
-        Err(_) => {
-            eprintln!("Taille de tampon sortie fixe refusée, repli sur le défaut système");
-            build_output(&config)
-                .map_err(|e| format!("Impossible d'ouvrir le flux audio sortie: {e}"))?
-        }
-    };
+    let stream = build_stream_with_fallback(&config, build_output)
+        .map_err(|e| format!("Impossible d'ouvrir le flux audio sortie: {e}"))?;
 
     stream
         .play()
@@ -699,6 +726,40 @@ mod tests {
         let rtt = ping_target("127.0.0.1", port, Duration::from_millis(500)).unwrap();
         assert!(rtt < Duration::from_millis(500), "rtt trop élevé: {rtt:?}");
         handle.join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "mesure manuelle : nécessite un périphérique de capture audio"]
+    fn measure_packet_cadence() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let handle = start_emitter("127.0.0.1", port, true, 1.0).expect("micro indisponible");
+
+        let mut arrivals = Vec::new();
+        let start = Instant::now();
+        let mut buf = [0u8; 2048];
+        while start.elapsed() < Duration::from_millis(1500) {
+            if sock.recv_from(&mut buf).is_ok() {
+                arrivals.push(start.elapsed());
+            }
+        }
+        handle.stop();
+
+        let gaps: Vec<f64> = arrivals
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0)
+            .collect();
+        let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+        println!(
+            "{} paquets, intervalle moyen {:.2} ms, min {:.2} ms, max {:.2} ms",
+            arrivals.len(),
+            mean,
+            gaps.iter().cloned().fold(f64::MAX, f64::min),
+            gaps.iter().cloned().fold(0.0, f64::max)
+        );
+        assert!(!arrivals.is_empty(), "aucun paquet audio reçu");
     }
 
     #[test]

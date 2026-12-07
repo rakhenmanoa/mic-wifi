@@ -4,7 +4,7 @@ pub const MAGIC: [u8; 4] = *b"WMIC";
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const AUDIO_SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_UDP_PORT: u16 = 45454;
-pub const MAX_AUDIO_SAMPLES_PER_PACKET: usize = 320; // 20 ms at 16 kHz
+pub const MAX_AUDIO_SAMPLES_PER_PACKET: usize = 160; // 10 ms at 16 kHz
 
 const TYPE_AUDIO: u8 = 1;
 const TYPE_ALARM: u8 = 2;

@@ -4,8 +4,8 @@ Application de micro karaoké sans fil / interphone réseau temps réel avec dé
 
 ## Fonctionnalités
 
-- **Émetteur (Micro Karaoké sans fil)** : capture microphone temps réel (`cpal`), rééchantillonnage `16 kHz` PCM mono, mode **Push-to-Talk** (souris/tactile ou touche `Espace`) ou **continu**, VU-mètre, réglage de gain, `Ping` UDP (affiche la latence réelle ou l'absence de réponse) et déclenchement d'alarme distante.
-- **Récepteur (Haut-parleur & Sirène)** : écoute UDP (port `45454` par défaut), buffer circulaire lock-free (`ringbuf`), lecture audio faible latence, générateur de sirène bitonale intégré (`680 Hz` / `1180 Hz`) avec contrôle de volume et alerte visuelle. Les paquets audio dupliqués ou arrivés dans le désordre sont ignorés, et le rééchantillonnage suit le débit annoncé dans les paquets.
+- **Émetteur (Micro Karaoké sans fil)** : capture microphone temps réel (`cpal`), rééchantillonnage `16 kHz` PCM mono, **paquets audio de 10 ms**, mode **Push-to-Talk** (souris/tactile ou touche `Espace`) ou **continu**, VU-mètre, réglage de gain, `Ping` UDP (affiche la latence réelle ou l'absence de réponse) et déclenchement d'alarme distante.
+- **Récepteur (Haut-parleur & Sirène)** : écoute UDP (port `45454` par défaut), buffer circulaire lock-free (`ringbuf`), lecture audio faible latence, **tampon de gigue adaptatif (10 ms minimum, jusqu'à 30 ms si le Wi-Fi gique)**, générateur de sirène bitonale intégré (`680 Hz` / `1180 Hz`) avec contrôle de volume et alerte visuelle. Les paquets audio dupliqués ou arrivés dans le désordre sont ignorés, et le rééchantillonnage suit le débit annoncé dans les paquets.
 - **Option Interface Mobile / Téléphone** : bouton **Vue Mobile / Vue Bureau** dans la barre d'en-tête (et bascule automatique sur écran étroit `< 540 px`) offrant une interface portrait tactile à 3 onglets (**Micro Karaoké**, **Haut-parleur**, **Réseau**) adaptée aux téléphones (ex. Arch Linux ARM / Wayland mobile).
 
 ## Prérequis (Linux / Arch)
