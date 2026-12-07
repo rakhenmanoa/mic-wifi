@@ -24,6 +24,8 @@ pub mod qobject {
         #[qproperty(QString, status_text)]
         #[qproperty(i32, tx_packets)]
         #[qproperty(i32, rx_packets)]
+        #[qproperty(bool, ping_in_flight)]
+        #[qproperty(i32, ping_ms)]
         type WirelessMicController = super::WirelessMicControllerRust;
 
         #[qinvokable]
@@ -92,11 +94,16 @@ pub struct WirelessMicControllerRust {
     status_text: QString,
     tx_packets: i32,
     rx_packets: i32,
+    /// Vrai pendant qu'un Ping attend sa réponse (retour visuel dans l'UI).
+    ping_in_flight: bool,
+    /// Dernier aller-retour mesuré en millisecondes, `-1` si inconnu ou échec.
+    ping_ms: i32,
 
     emitter: Option<EmitterHandle>,
     receiver: Option<ReceiverHandle>,
     telemetry_running: Arc<AtomicBool>,
-    ping_in_flight: AtomicBool,
+    /// Empêche deux Ping simultanés.
+    ping_guard: AtomicBool,
 }
 
 impl Default for WirelessMicControllerRust {
@@ -119,10 +126,12 @@ impl Default for WirelessMicControllerRust {
             status_text: QString::from("Prêt — choisissez Émetteur, Récepteur, ou les deux."),
             tx_packets: 0,
             rx_packets: 0,
+            ping_in_flight: false,
+            ping_ms: -1,
             emitter: None,
             receiver: None,
             telemetry_running: Arc::new(AtomicBool::new(false)),
-            ping_in_flight: AtomicBool::new(false),
+            ping_guard: AtomicBool::new(false),
         }
     }
 }
@@ -292,13 +301,14 @@ impl qobject::WirelessMicController {
 
         // Un seul ping à la fois, et jamais sur le fil Qt : l'attente du Pong
         // peut durer jusqu'à PING_TIMEOUT.
-        if self.rust().ping_in_flight.swap(true, Ordering::SeqCst) {
+        if self.rust().ping_guard.swap(true, Ordering::SeqCst) {
             self.as_mut()
                 .set_status_text(QString::from("Ping déjà en cours…"));
             return;
         }
 
         let qt_thread = self.qt_thread();
+        self.as_mut().set_ping_in_flight(true);
         self.as_mut()
             .set_status_text(QString::from(&format!("Ping vers {target}:{port}…")));
 
@@ -307,15 +317,20 @@ impl qobject::WirelessMicController {
             let _ = qt_thread.queue(move |mut qobj| {
                 qobj.as_mut()
                     .rust_mut()
-                    .ping_in_flight
+                    .ping_guard
                     .store(false, Ordering::SeqCst);
                 let message = match result {
-                    Ok(rtt) => format!(
-                        "Réponse de {target}:{port} en {} ms",
-                        rtt.as_millis().max(1)
-                    ),
-                    Err(err) => err,
+                    Ok(rtt) => {
+                        let ms = rtt.as_millis().max(1) as i32;
+                        qobj.as_mut().set_ping_ms(ms);
+                        format!("Réponse de {target}:{port} en {ms} ms")
+                    }
+                    Err(err) => {
+                        qobj.as_mut().set_ping_ms(-1);
+                        err
+                    }
                 };
+                qobj.as_mut().set_ping_in_flight(false);
                 qobj.as_mut().set_status_text(QString::from(&message));
             });
         });
