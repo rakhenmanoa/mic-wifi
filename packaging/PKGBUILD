@@ -6,7 +6,7 @@ pkgdesc="Micro karaoké sans fil et interphone réseau UDP, avec alarme distante
 arch=('x86_64' 'aarch64')
 url="https://github.com/rakhenmanoa/mic-wifi"
 license=('custom')
-depends=('gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'alsa-lib')
+depends=('gcc-libs' 'glibc' 'qt6-base' 'qt6-declarative' 'qt6-svg' 'alsa-lib' 'opus')
 makedepends=('cargo' 'rust' 'clang')
 optdepends=('qt6-wayland: session Wayland native'
             'pipewire: serveur audio PipeWire')

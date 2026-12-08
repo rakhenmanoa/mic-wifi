@@ -1,7 +1,9 @@
 use crate::protocol::{
-    decode_packet, encode_audio_into, encode_packet, is_newer_sequence, Packet, AUDIO_SAMPLE_RATE,
+    decode_packet, encode_opus_into, encode_packet, is_newer_sequence, Packet, AUDIO_SAMPLE_RATE,
     MAX_AUDIO_SAMPLES_PER_PACKET,
 };
+use audiopus::coder::{Decoder, Encoder};
+use audiopus::{Application, Bitrate, Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -14,19 +16,29 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
-/// PREBUFFER (5 ms) : réserve minimale avant de (re)prendre la lecture. Elle
-///                    est alignée sur un paquet pour démarrer dès le premier
-///                    datagramme reçu. Si une sous-urne survient (gigue
-///                    Wi-Fi), la cible monte de 5 ms par incident jusqu'à
-///                    30 ms, puis redescend vers la valeur minimale après 5 s
-///                    de lecture stable.
+/// PREBUFFER (5 à 80 ms, réglable dans l'UI) : réserve minimale avant de
+///                    (re)prendre la lecture. Elle est alignée sur un paquet
+///                    pour démarrer dès le premier datagramme reçu. Si une
+///                    sous-urne survient (gigue Wi-Fi), la cible monte de 5 ms
+///                    par incident jusqu'à 30 ms, puis redescend vers la valeur
+///                    choisie après 5 s de lecture stable.
 /// MAX (80 ms)      : au-delà, on supprime le plus ancien (rafale Wi-Fi) pour
 ///                    rester en temps réel au lieu d'accumuler indéfiniment.
-pub const VOICE_PREBUFFER_SAMPLES: usize = 80;
+pub const VOICE_PREBUFFER_MS: u32 = 5;
+/// Bornes du pré-tampon réglable depuis l'interface (millisecondes).
+pub const VOICE_PREBUFFER_MIN_MS: u32 = 5;
+pub const VOICE_PREBUFFER_MAX_MS: u32 = 80;
+pub const VOICE_PREBUFFER_SAMPLES: usize = (VOICE_PREBUFFER_MS as usize) * 16;
 const VOICE_MAX_PREBUFFER_SAMPLES: usize = 480;
 const VOICE_PREBUFFER_STEP: usize = 80;
 pub const VOICE_MAX_BUFFER_SAMPLES: usize = 1280;
 
+/// Opus frame size: one packet per 5 ms of voice, so compression does not add
+/// packetisation delay on top of the 5 ms transport interval.
+const OPUS_FRAME_SAMPLES: usize = MAX_AUDIO_SAMPLES_PER_PACKET;
+/// 32 kbps is plenty for a 16 kHz mono voice stream (~10× smaller than the raw
+/// PCM16 it replaces), which cuts Wi-Fi airtime and therefore jitter.
+const OPUS_BITRATE_BPS: i32 = 32_000;
 /// Upper edge of the voice band kept when resampling (Hz). 7.2 kHz keeps the
 /// useful speech content of the 16 kHz stream while leaving room for the
 /// filter transition band below Nyquist.
@@ -235,6 +247,10 @@ pub struct ReceiverState {
     /// Sample rate announced by the latest audio packet (Hz), used by the
     /// playback thread so a peer sending a different rate still sounds right.
     pub input_rate: AtomicU32,
+    /// Réserve minimale demandée par l'utilisateur, en millisecondes. Un réseau
+    /// stable supporte la valeur minimale ; sur Wi-Fi instable, l'augmenter
+    /// échange un peu de latence contre beaucoup moins de coupures.
+    pub prebuffer_ms: AtomicU32,
 }
 
 impl ReceiverState {
@@ -246,7 +262,25 @@ impl ReceiverState {
             rx_level_bits: AtomicU32::new(0.0_f32.to_bits()),
             rx_packets: AtomicU64::new(0),
             input_rate: AtomicU32::new(AUDIO_SAMPLE_RATE),
+            prebuffer_ms: AtomicU32::new(VOICE_PREBUFFER_MS),
         })
+    }
+
+    /// Sets the user-requested jitter-buffer floor, in milliseconds.
+    pub fn set_prebuffer_ms(&self, ms: u32) {
+        self.prebuffer_ms.store(
+            ms.clamp(VOICE_PREBUFFER_MIN_MS, VOICE_PREBUFFER_MAX_MS),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Current jitter-buffer floor in samples (16 samples per millisecond).
+    pub fn prebuffer_samples(&self) -> usize {
+        (self
+            .prebuffer_ms
+            .load(Ordering::Relaxed)
+            .clamp(VOICE_PREBUFFER_MIN_MS, VOICE_PREBUFFER_MAX_MS) as usize)
+            * 16
     }
 
     pub fn set_alarm_active(&self, active: bool) {
@@ -411,6 +445,19 @@ pub fn start_emitter(
         (in_rate as f32 * 0.45).min(VOICE_BAND_EDGE_HZ),
     );
     let mut filtered: Vec<f32> = Vec::with_capacity(2048);
+    let mut opus_packet: Vec<u8> = vec![0u8; 512];
+
+    // Voix compressée en Opus (32 kbps mono au lieu de 256 kbps de PCM16) :
+    // dix fois moins d'airtime Wi-Fi, donc moins de gigue, avec trames de
+    // 5 ms pour ne rien ajouter à la latence de paquétisation. La FEC et
+    // l'estimation de pertes rendent les coupures isolées quasi inaudibles.
+    let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, Application::Voip)
+        .map_err(|e| format!("Initialisation du codec Opus impossible: {e}"))?;
+    encoder
+        .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
+        .map_err(|e| format!("Réglage du débit Opus impossible: {e}"))?;
+    let _ = encoder.set_inband_fec(true);
+    let _ = encoder.set_packet_loss_perc(10);
 
     let process_mono = move |mono: &[f32]| {
         if !state_cb.running.load(Ordering::Relaxed) {
@@ -466,19 +513,21 @@ pub fn start_emitter(
             phase = 0.0;
         }
 
-        // Encodage direct depuis le tampon : pas d'allocation par paquet dans
-        // le callback temps réel.
-        while pending_samples.len() >= MAX_AUDIO_SAMPLES_PER_PACKET {
-            encode_audio_into(
-                seq,
-                AUDIO_SAMPLE_RATE,
-                &pending_samples[..MAX_AUDIO_SAMPLES_PER_PACKET],
-                &mut udp_buf,
-            );
+        // Encodage direct depuis le tampon : tampons réutilisés, donc aucune
+        // allocation par paquet dans le callback temps réel.
+        while pending_samples.len() >= OPUS_FRAME_SAMPLES {
+            let Ok(len) = encoder.encode(&pending_samples[..OPUS_FRAME_SAMPLES], &mut opus_packet)
+            else {
+                // Refus du codec (trame invalide) : on jette la trame pour
+                // éviter de bloquer le flux.
+                pending_samples.drain(..OPUS_FRAME_SAMPLES);
+                continue;
+            };
+            encode_opus_into(seq, AUDIO_SAMPLE_RATE, &opus_packet[..len], &mut udp_buf);
             if socket.send_to(&udp_buf, target_addr).is_ok() {
                 state_cb.tx_packets.fetch_add(1, Ordering::Relaxed);
             }
-            pending_samples.drain(..MAX_AUDIO_SAMPLES_PER_PACKET);
+            pending_samples.drain(..OPUS_FRAME_SAMPLES);
             seq = seq.wrapping_add(1);
         }
     };
@@ -642,6 +691,12 @@ where
             let _ = cons.try_pop();
         }
         let now = Instant::now();
+        // Plancher choisi par l'utilisateur : la cible adaptative ne descend
+        // jamais sous lui et s'y recale dès qu'il change.
+        let prebuffer_floor = out_state.prebuffer_samples();
+        if prebuffer_target < prebuffer_floor {
+            prebuffer_target = prebuffer_floor;
+        }
         if buffer_started && cons.occupied_len() == 0 {
             // Sous-urne : on ré-arme et on élargit la réserve (5 ms par incident).
             buffer_started = false;
@@ -649,14 +704,14 @@ where
                 (prebuffer_target + VOICE_PREBUFFER_STEP).min(VOICE_MAX_PREBUFFER_SAMPLES);
             last_underrun = Some(now);
         } else if now.duration_since(last_decay) >= Duration::from_secs(5) {
-            // 5 s sans sous-urne : on redescend vers la latence minimale.
+            // 5 s sans sous-urne : on redescend vers la réserve choisie.
             last_decay = now;
             let stable =
                 last_underrun.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
             if stable {
                 prebuffer_target = prebuffer_target
                     .saturating_sub(VOICE_PREBUFFER_STEP)
-                    .max(VOICE_PREBUFFER_SAMPLES);
+                    .max(prebuffer_floor);
             }
         }
         if !buffer_started && cons.occupied_len() >= prebuffer_target {
@@ -778,9 +833,16 @@ where
         .play()
         .map_err(|e| format!("Impossible de démarrer la lecture audio: {e}"))?;
 
+    // Décodeur Opus du flux entrant. Un pair plus ancien peut encore envoyer
+    // du PCM16 brut : les deux formats restent acceptés.
+    let mut decoder = Decoder::new(OpusRate::Hz16000, OpusChannels::Mono)
+        .map_err(|e| format!("Initialisation du décodeur Opus impossible: {e}"))?;
+
     let udp_state = Arc::clone(&state);
     let udp_thread = thread::spawn(move || {
         let mut buf = [0u8; 2048];
+        // 120 ms à 48 kHz : large pour n'importe quelle trame Opus acceptée.
+        let mut decode_buf = vec![0i16; 5_760];
         // Dernier numéro de séquence audio accepté : un paquet retardé ou
         // dupliqué (réseau Wi-Fi) est ignoré pour ne pas casser la voix.
         // `seq == 0` marque un redémarrage de l'émetteur.
@@ -808,6 +870,42 @@ where
                                 // Le fil de lecture gère lui-même la gigue
                                 // (pré-tampon + écrêtage au-delà de 80 ms).
                                 let _ = prod.push_slice(&samples);
+                            }
+                            Packet::OpusAudio {
+                                seq,
+                                sample_rate,
+                                payload,
+                            } => {
+                                let fresh = last_seq
+                                    .is_none_or(|prev| seq == 0 || is_newer_sequence(seq, prev));
+                                if !fresh {
+                                    continue;
+                                }
+                                // Trou de gigue : le codec comble les trames
+                                // manquantes (PLC) au lieu de laisser un blanc.
+                                if let Some(prev) = last_seq {
+                                    let gap = seq.wrapping_sub(prev);
+                                    for _ in 1..gap.min(4) {
+                                        if let Ok(n) = decoder.decode(
+                                            None::<&[u8]>,
+                                            &mut decode_buf[..],
+                                            false,
+                                        ) {
+                                            let _ = prod.push_slice(&decode_buf[..n]);
+                                        }
+                                    }
+                                }
+                                last_seq = Some(seq);
+                                if (8_000..=96_000).contains(&sample_rate) {
+                                    udp_state.input_rate.store(sample_rate, Ordering::Relaxed);
+                                }
+                                if let Ok(n) = decoder.decode(
+                                    Some(payload.as_slice()),
+                                    &mut decode_buf[..],
+                                    false,
+                                ) {
+                                    let _ = prod.push_slice(&decode_buf[..n]);
+                                }
                             }
                             Packet::Alarm { active } => {
                                 let prev = udp_state.alarm_active.swap(active, Ordering::Relaxed);
@@ -880,6 +978,55 @@ fn downmix_u16_into(data: &[u16], channels: usize, out: &mut Vec<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::encode_audio_into;
+
+    fn opus_tone_roundtrip() -> (usize, f32) {
+        let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, Application::Voip)
+            .expect("encodeur Opus");
+        encoder
+            .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
+            .expect("débit Opus");
+        let mut decoder =
+            Decoder::new(OpusRate::Hz16000, OpusChannels::Mono).expect("décodeur Opus");
+
+        let mut packet = vec![0u8; 512];
+        let mut decoded = vec![0i16; 5_760];
+        let mut total = 0usize;
+        let mut peak = 0.0_f32;
+        for frame in 0..40 {
+            let samples: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+                .map(|i| {
+                    let n = frame * OPUS_FRAME_SAMPLES + i;
+                    let t = n as f32 / AUDIO_SAMPLE_RATE as f32;
+                    let s = (TAU * 700.0 * t).sin() * 0.5;
+                    (soft_clip(s) * i16::MAX as f32) as i16
+                })
+                .collect();
+            let len = encoder.encode(&samples, &mut packet).expect("encodage Opus");
+            total += len;
+            let n = decoder
+                .decode(Some(&packet[..len]), &mut decoded[..], false)
+                .expect("décodage Opus");
+            // Les premières trames chauffent le codec : on ignore le début.
+            if frame >= 10 {
+                for &s in &decoded[..n] {
+                    peak = peak.max((s as f32 / i16::MAX as f32).abs());
+                }
+            }
+        }
+        (total, peak)
+    }
+
+    #[test]
+    fn opus_roundtrip_keeps_the_voice_audible_and_shrinks_the_stream() {
+        let (bytes, peak) = opus_tone_roundtrip();
+        let raw_bytes = 40 * OPUS_FRAME_SAMPLES * 2;
+        assert!(peak > 0.2, "tone trop atténué après l'aller-retour Opus: {peak:.3}");
+        assert!(
+            bytes * 4 < raw_bytes,
+            "compression insuffisante: {bytes} octets pour {raw_bytes} en PCM16"
+        );
+    }
 
     #[test]
     fn ping_reports_round_trip_time() {
@@ -910,11 +1057,13 @@ mod tests {
         let handle = start_emitter("127.0.0.1", port, true, 1.0).expect("micro indisponible");
 
         let mut arrivals = Vec::new();
+        let mut payload_bytes = 0usize;
         let start = Instant::now();
         let mut buf = [0u8; 2048];
         while start.elapsed() < Duration::from_millis(1500) {
-            if sock.recv_from(&mut buf).is_ok() {
+            if let Ok((len, _)) = sock.recv_from(&mut buf) {
                 arrivals.push(start.elapsed());
+                payload_bytes += len.saturating_sub(14);
             }
         }
         handle.stop();
@@ -925,11 +1074,12 @@ mod tests {
             .collect();
         let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
         println!(
-            "{} paquets, intervalle moyen {:.2} ms, min {:.2} ms, max {:.2} ms",
+            "{} paquets, intervalle moyen {:.2} ms, min {:.2} ms, max {:.2} ms, {:.0} octets utiles/paquet",
             arrivals.len(),
             mean,
             gaps.iter().cloned().fold(f64::MAX, f64::min),
-            gaps.iter().cloned().fold(0.0, f64::max)
+            gaps.iter().cloned().fold(0.0, f64::max),
+            payload_bytes as f64 / arrivals.len().max(1) as f64
         );
         assert!(!arrivals.is_empty(), "aucun paquet audio reçu");
     }
@@ -1020,6 +1170,78 @@ mod tests {
 
         assert_eq!(packets, 200, "paquets audio non tous décodés: {packets}");
         assert!(peak > 0.02, "le flux reçu n'a produit aucun niveau audible: {peak:.3}");
+    }
+
+    /// Envoie un flux Opus de 1 kHz à `port` en temps réel et renvoie le délai
+    /// entre la première émission et le premier niveau audible en sortie.
+    fn measure_receiver_latency(port: u16, prebuffer_ms: u32) -> Duration {
+        let handle = start_receiver(port, 0.0, |_| {}).expect("sortie audio indisponible");
+        handle.state.set_prebuffer_ms(prebuffer_ms);
+        thread::sleep(Duration::from_millis(200));
+
+        let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, Application::Voip)
+            .expect("encodeur Opus");
+        encoder
+            .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
+            .unwrap();
+        let mut packet = vec![0u8; 512];
+        let mut datagrams: Vec<Vec<u8>> = Vec::new();
+        for frame in 0..300u32 {
+            let samples: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+                .map(|i| {
+                    let n = frame as usize * OPUS_FRAME_SAMPLES + i;
+                    let t = n as f32 / AUDIO_SAMPLE_RATE as f32;
+                    ((TAU * 1_000.0 * t).sin() * 0.6 * i16::MAX as f32) as i16
+                })
+                .collect();
+            let len = encoder.encode(&samples, &mut packet).expect("encodage Opus");
+            let mut datagram = Vec::new();
+            encode_opus_into(frame, AUDIO_SAMPLE_RATE, &packet[..len], &mut datagram);
+            datagrams.push(datagram);
+        }
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let frame_period = Duration::from_micros(5_000);
+        let start = Instant::now();
+        let mut onset = None;
+        for (idx, datagram) in datagrams.iter().enumerate() {
+            let due = start + frame_period * idx as u32;
+            let wait = due.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                thread::sleep(wait);
+            }
+            sender.send_to(datagram, ("127.0.0.1", port)).unwrap();
+            // Sondage au milliseconde près jusqu'à la trame suivante.
+            while Instant::now() < due + frame_period {
+                if handle.state.rx_level() > 0.05 {
+                    onset = Some(Instant::now().duration_since(start));
+                    break;
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            if onset.is_some() {
+                break;
+            }
+        }
+        handle.stop();
+        onset.expect("aucun niveau audible détecté côté récepteur")
+    }
+
+    #[test]
+    #[ignore = "mesure manuelle : nécessite une sortie audio"]
+    fn measure_receiver_latency_against_the_prebuffer_setting() {
+        let minimal = measure_receiver_latency(45_731, VOICE_PREBUFFER_MIN_MS);
+        let buffered = measure_receiver_latency(45_732, 60);
+        println!(
+            "latence récepteur mesurée en localhost : {:.1} ms avec {} ms de tampon, {:.1} ms avec 60 ms",
+            minimal.as_secs_f64() * 1000.0,
+            VOICE_PREBUFFER_MIN_MS,
+            buffered.as_secs_f64() * 1000.0
+        );
+        assert!(
+            buffered >= minimal + Duration::from_millis(20),
+            "elargir le tampon n'a pas ajoute la latence attendue: {minimal:?} puis {buffered:?}"
+        );
     }
 
     #[test]

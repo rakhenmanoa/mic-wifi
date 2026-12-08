@@ -20,6 +20,7 @@ pub mod qobject {
         #[qproperty(bool, alarm_active)]
         #[qproperty(bool, remote_alarm_sent)]
         #[qproperty(f32, alarm_volume)]
+        #[qproperty(i32, receiver_prebuffer_ms)]
         #[qproperty(f32, mic_gain)]
         #[qproperty(QString, status_text)]
         #[qproperty(i32, tx_packets)]
@@ -57,6 +58,9 @@ pub mod qobject {
 
         #[qinvokable]
         fn set_siren_volume(self: Pin<&mut WirelessMicController>, volume: f32);
+
+        #[qinvokable]
+        fn set_receiver_prebuffer(self: Pin<&mut WirelessMicController>, ms: i32);
 
         #[qinvokable]
         fn toggle_remote_alarm(self: Pin<&mut WirelessMicController>);
@@ -102,6 +106,8 @@ pub struct WirelessMicControllerRust {
     alarm_active: bool,
     remote_alarm_sent: bool,
     alarm_volume: f32,
+    /// Réserve anti-gigue demandée au récepteur, en millisecondes.
+    receiver_prebuffer_ms: i32,
     mic_gain: f32,
     status_text: QString,
     tx_packets: i32,
@@ -150,6 +156,7 @@ impl Default for WirelessMicControllerRust {
             alarm_active: false,
             remote_alarm_sent: false,
             alarm_volume: 0.75,
+            receiver_prebuffer_ms: crate::audio::VOICE_PREBUFFER_MS as i32,
             mic_gain: 1.2,
             status_text: QString::from("Prêt — choisissez Émetteur, Récepteur, ou les deux."),
             tx_packets: 0,
@@ -241,6 +248,9 @@ impl qobject::WirelessMicController {
             });
         }) {
             Ok(handle) => {
+                handle
+                    .state
+                    .set_prebuffer_ms(*self.receiver_prebuffer_ms() as u32);
                 self.as_mut().rust_mut().receiver = Some(handle);
                 self.as_mut().set_receiver_running(true);
                 self.as_mut().set_status_text(QString::from(&format!(
@@ -283,6 +293,17 @@ impl qobject::WirelessMicController {
         self.as_mut().set_alarm_volume(clamped);
         if let Some(receiver) = self.as_ref().rust().receiver.as_ref() {
             receiver.state.set_alarm_volume(clamped);
+        }
+    }
+
+    pub fn set_receiver_prebuffer(mut self: Pin<&mut Self>, ms: i32) {
+        let clamped = ms.clamp(
+            crate::audio::VOICE_PREBUFFER_MIN_MS as i32,
+            crate::audio::VOICE_PREBUFFER_MAX_MS as i32,
+        );
+        self.as_mut().set_receiver_prebuffer_ms(clamped);
+        if let Some(receiver) = self.as_ref().rust().receiver.as_ref() {
+            receiver.state.set_prebuffer_ms(clamped as u32);
         }
     }
 

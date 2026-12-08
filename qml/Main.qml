@@ -872,6 +872,33 @@ ApplicationWindow {
                     }
                 }
 
+                // Réserve anti-gigue : plus elle est grande, moins il y a de
+                // coupures sur un Wi-Fi instable, au prix de la latence.
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    Label {
+                        text: "Tampon"
+                        color: theme.textMuted
+                        font.pixelSize: 12
+                    }
+                    VSlider {
+                        Layout.fillWidth: true
+                        from: 5
+                        to: 80
+                        stepSize: 5
+                        value: ctrl.receiver_prebuffer_ms
+                        onMoved: ctrl.set_receiver_prebuffer(Math.round(value))
+                    }
+                    Label {
+                        text: ctrl.receiver_prebuffer_ms + " ms"
+                        color: theme.text
+                        font.pixelSize: 12
+                        horizontalAlignment: Text.AlignRight
+                        Layout.preferredWidth: 46
+                    }
+                }
+
                 VButton {
                     Layout.fillWidth: true
                     implicitHeight: 40
@@ -1243,6 +1270,32 @@ ApplicationWindow {
                                 font.pixelSize: 13
                                 horizontalAlignment: Text.AlignRight
                                 Layout.preferredWidth: 40
+                            }
+                        }
+
+                        // Réserve anti-gigue réglable (5 à 80 ms).
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+                            Label {
+                                text: "Tampon"
+                                color: theme.textMuted
+                                font.pixelSize: 13
+                            }
+                            VSlider {
+                                Layout.fillWidth: true
+                                from: 5
+                                to: 80
+                                stepSize: 5
+                                value: ctrl.receiver_prebuffer_ms
+                                onMoved: ctrl.set_receiver_prebuffer(Math.round(value))
+                            }
+                            Label {
+                                text: ctrl.receiver_prebuffer_ms + " ms"
+                                color: theme.text
+                                font.pixelSize: 13
+                                horizontalAlignment: Text.AlignRight
+                                Layout.preferredWidth: 50
                             }
                         }
 

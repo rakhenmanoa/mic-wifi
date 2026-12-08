@@ -5,6 +5,7 @@ edition = "2021"
 description = "Wireless microphone intercom and remote alarm over UDP using Rust, Qt 6 QML (CXX-Qt), and CPAL"
 
 [dependencies]
+audiopus = { version = "0.2.0", features = ["coder"] }
 cpal = "0.15"
 cxx = "1.0"
 cxx-qt = "0.10"

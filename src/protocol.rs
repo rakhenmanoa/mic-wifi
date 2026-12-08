@@ -13,6 +13,11 @@ const TYPE_AUDIO: u8 = 1;
 const TYPE_ALARM: u8 = 2;
 const TYPE_PING: u8 = 3;
 const TYPE_PONG: u8 = 4;
+const TYPE_OPUS: u8 = 5;
+
+/// Payload size of one 5 ms Opus frame at 16 kHz (80 samples) in the worst
+/// case we accept: ~32 kbps CBR plus room for the encoder's transient bursts.
+const MAX_OPUS_PAYLOAD: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Packet {
@@ -20,6 +25,13 @@ pub enum Packet {
         seq: u32,
         sample_rate: u32,
         samples: Vec<i16>,
+    },
+    /// Voix compressée en Opus (16 kHz mono). `sample_rate` reste la fréquence
+    /// annoncée pour que le récepteur sache dans quel format ressortir le flux.
+    OpusAudio {
+        seq: u32,
+        sample_rate: u32,
+        payload: Vec<u8>,
     },
     Alarm {
         active: bool,
@@ -46,6 +58,19 @@ pub fn encode_audio_into(seq: u32, sample_rate: u32, samples: &[i16], buf: &mut 
     }
 }
 
+/// Encodes a compressed voice frame into `buf` without extra heap allocations
+/// after warmup.
+pub fn encode_opus_into(seq: u32, sample_rate: u32, payload: &[u8], buf: &mut Vec<u8>) {
+    buf.clear();
+    buf.reserve(14 + payload.len());
+    buf.extend_from_slice(&MAGIC);
+    buf.push(PROTOCOL_VERSION);
+    buf.push(TYPE_OPUS);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(payload);
+}
+
 /// Encodes any control or audio packet into a freshly allocated byte vector.
 pub fn encode_packet(packet: &Packet) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -55,6 +80,11 @@ pub fn encode_packet(packet: &Packet) -> Vec<u8> {
             sample_rate,
             samples,
         } => encode_audio_into(*seq, *sample_rate, samples, &mut buf),
+        Packet::OpusAudio {
+            seq,
+            sample_rate,
+            payload,
+        } => encode_opus_into(*seq, *sample_rate, payload, &mut buf),
         Packet::Alarm { active } => {
             buf.extend_from_slice(&MAGIC);
             buf.push(PROTOCOL_VERSION);
@@ -102,6 +132,22 @@ pub fn decode_packet(data: &[u8]) -> Option<Packet> {
                 seq,
                 sample_rate,
                 samples,
+            })
+        }
+        TYPE_OPUS => {
+            if data.len() < 15 {
+                return None;
+            }
+            let seq = u32::from_le_bytes(data[6..10].try_into().ok()?);
+            let sample_rate = u32::from_le_bytes(data[10..14].try_into().ok()?);
+            let payload = &data[14..];
+            if payload.len() > MAX_OPUS_PAYLOAD {
+                return None;
+            }
+            Some(Packet::OpusAudio {
+                seq,
+                sample_rate,
+                payload: payload.to_vec(),
             })
         }
         TYPE_ALARM => {
@@ -191,6 +237,16 @@ mod tests {
         assert!(is_newer_sequence(0, u32::MAX));
         assert!(is_newer_sequence(2, u32::MAX - 1));
         assert!(!is_newer_sequence(u32::MAX - 1, 2));
+    }
+
+    #[test]
+    fn roundtrip_opus_packet() {
+        let pkt = Packet::OpusAudio {
+            seq: 7,
+            sample_rate: AUDIO_SAMPLE_RATE,
+            payload: vec![0x01, 0x02, 0x03, 0x04],
+        };
+        assert_eq!(decode_packet(&encode_packet(&pkt)), Some(pkt));
     }
 
     #[test]
