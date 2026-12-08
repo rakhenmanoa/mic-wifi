@@ -5,7 +5,7 @@ Application de micro karaoké sans fil / interphone réseau temps réel avec dé
 ## Fonctionnalités
 
 - **Émetteur (Micro Karaoké sans fil)** : capture microphone temps réel (`cpal`), rééchantillonnage `16 kHz` mono avec **coupe-bas à 90 Hz** et **filtre anti-repliement** avant décimation, **compression Opus mono 32 kbps en trames de 5 ms** (FEC intégrée et estimation de 10 % de pertes ; ~21 octets utiles par paquet au lieu de 160 en PCM16, soit 10× moins d'airtime Wi-Fi), mode **Push-to-Talk** (souris/tactile ou touche `Espace`) ou **continu**, VU-mètre, réglage de gain, `Ping` UDP (affiche la latence réelle — pastille `ms` colorée, état « mesure en cours » et échec explicite) et déclenchement d'alarme distante.
-- **Récepteur (Haut-parleur & Sirène)** : écoute UDP (port `45454` par défaut), buffer circulaire lock-free (`ringbuf`), **décodage Opus** avec **PLC** (le codec comble les trames perdues au lieu de laisser un blanc) tout en acceptant encore le PCM16 brut d'un pair plus ancien, lecture audio faible latence avec fondu anti-clic et **limiteur doux** (au lieu d'un écrêtage dur), **tampon de gigue réglable de 5 à 80 ms depuis l'interface** (plancher anti-gigue qui s'élargit de 5 ms par sous-urne jusqu'à 30 ms puis revient à la valeur choisie), générateur de sirène bitonale intégré (`680 Hz` / `1180 Hz`) avec contrôle de volume et alerte visuelle. Les paquets audio dupliqués ou arrivés dans le désordre sont ignorés, et le rééchantillonnage suit le débit annoncé dans les paquets.
+- **Récepteur (Haut-parleur & Sirène)** : écoute UDP (port `45454` par défaut), buffer circulaire lock-free (`ringbuf`), **décodage Opus** avec **PLC** (le codec comble les trames perdues au lieu de laisser un blanc) tout en acceptant encore le PCM16 brut d'un pair plus ancien, lecture audio faible latence avec fondu anti-clic et **limiteur doux** (au lieu d'un écrêtage dur), **tampon de gigue réglable de 5 à 80 ms depuis l'interface** (plancher anti-gigue qui s'élargit de 5 ms par sous-urne jusqu'à 30 ms puis revient à la valeur choisie, avec **asservissement qui résorbe la réserve** après une rafale Wi-Fi au lieu de la laisser en retard permanent), **lecture en 48 kHz mono** pour éviter tout rééchantillonnage dans PipeWire, générateur de sirène bitonale intégré (`680 Hz` / `1180 Hz`) avec contrôle de volume et alerte visuelle. Les paquets audio dupliqués ou arrivés dans le désordre sont ignorés, et le rééchantillonnage suit le débit annoncé dans les paquets.
 - **Option Interface Mobile / Téléphone** : bouton **Vue Mobile / Vue Bureau** dans la barre d'en-tête (et bascule automatique sur écran étroit `< 620 px`) offrant une interface portrait tactile à 3 onglets défilables (**Micro Karaoké**, **Haut-parleur**, **Réseau**) adaptée aux téléphones (ex. Arch Linux ARM / Wayland mobile).
 - **Zone de notification** : une icône de barre d'état (SVG embarqué dans le binaire) et un menu pour masquer/afficher la fenêtre, activer ou couper le micro et le haut-parleur, couper la sirène et quitter — pratique quand la fenêtre est réduite. L'infobulle affiche l'état courant.
 - **Thème KDE Plasma** : les couleurs de l'interface (fond, surfaces, texte, couleur d'accent, états positif/négatif/neutre) sont lues au démarrage dans le schéma de couleurs Plasma de l'utilisateur — `kdeglobals` ou le fichier `.colors` qu'il référence — et les nuances (survol, bordure, contraste du texte) en sont dérivées. Sans configuration KDE, la palette sombre intégrée est utilisée.
@@ -41,12 +41,14 @@ makepkg -si
 cargo test
 ```
 
-Trois tests de mesure sont ignorés par défaut (ils ouvrent le micro ou le haut-parleur) :
+Cinq tests de mesure sont ignorés par défaut (ils ouvrent le micro ou le haut-parleur) :
 
 ```bash
 cargo test measure_packet_cadence -- --ignored --nocapture
 cargo test receiver_decodes_and_plays_a_streamed_tone -- --ignored --nocapture
 cargo test measure_receiver_latency_against_the_prebuffer_setting -- --ignored --nocapture
+cargo test measure_jitter_buffer_recovery_after_a_wifi_burst -- --ignored --nocapture
+cargo test report_output_audio_config -- --ignored --nocapture
 ```
 
 Résultats mesurés sur une machine de développement (micro et sortie PipeWire réels) :
@@ -54,5 +56,9 @@ Résultats mesurés sur une machine de développement (micro et sortie PipeWire 
 | Mesure | Valeur |
 | --- | --- |
 | Cadence des paquets audio émis | `5,00 ms`, `21 octets` utiles par paquet |
-| Latence récepteur avec 5 ms de tampon | `7,5 ms` (local) |
-| Latence récepteur avec 60 ms de tampon | `62,7 ms` |
+| Latence récepteur avec 5 ms de tampon | `7,6 ms` (local) |
+| Latence récepteur avec 60 ms de tampon | `61,6 ms` |
+| Réserve après rafales Wi-Fi (trous de 200 ms) | `30,6 ms` (dont 20 ms de marge adaptative), contre `82,7 ms` avant l'asservissement |
+| Sortie audio retenue | `48 000 Hz`, mono, `F32` (aucun rééchantillonnage côté PipeWire) |
+
+Le tampon de gigue est **asservi** : au-delà de 15 ms d'écart avec la cible, une trame de 5 ms est retirée par cycle ; entre 5 et 15 ms, la consommation accélère de 2 % jusqu'au retour à la cible. Sans cela, chaque rafale Wi-Fi laissait sa durée en retard définitif (plafond de 80 ms), et le curseur « Tampon » n'avait plus d'effet une fois la réserve remplie.

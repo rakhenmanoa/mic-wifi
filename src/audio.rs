@@ -22,8 +22,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 ///                    sous-urne survient (gigue Wi-Fi), la cible monte de 5 ms
 ///                    par incident jusqu'à 30 ms, puis redescend vers la valeur
 ///                    choisie après 5 s de lecture stable.
-/// MAX (80 ms)      : au-delà, on supprime le plus ancien (rafale Wi-Fi) pour
-///                    rester en temps réel au lieu d'accumuler indéfiniment.
+/// MAX (80 ms)      : plafond absolu, au-delà on supprime le plus ancien (rafale
+///                    Wi-Fi) pour rester en temps réel au lieu d'accumuler.
+/// DRAIN            : asservissement qui ramène l'occupation vers la cible. Sans
+///                    lui, chaque rafale Wi-Fi laissait sa durée en retard
+///                    définitif (mesuré : 80 ms après quelques rafales).
 pub const VOICE_PREBUFFER_MS: u32 = 5;
 /// Bornes du pré-tampon réglable depuis l'interface (millisecondes).
 pub const VOICE_PREBUFFER_MIN_MS: u32 = 5;
@@ -32,6 +35,16 @@ pub const VOICE_PREBUFFER_SAMPLES: usize = (VOICE_PREBUFFER_MS as usize) * 16;
 const VOICE_MAX_PREBUFFER_SAMPLES: usize = 480;
 const VOICE_PREBUFFER_STEP: usize = 80;
 pub const VOICE_MAX_BUFFER_SAMPLES: usize = 1280;
+/// Écart toléré au-dessus de la cible avant d'agir (5 ms).
+const VOICE_DRAIN_DEADBAND_SAMPLES: usize = 80;
+/// Au-delà de cet écart (15 ms), on retire une trame entière (5 ms) par
+/// remplissage : la réserve se résorbe en quelques dizaines de millisecondes
+/// au lieu de rester bloquée.
+const VOICE_DRAIN_COARSE_SAMPLES: usize = 240;
+/// Rattrapage fin, appliqué dans la zone morte : on consomme 2 % plus vite,
+/// soit 34 centièmes de ton, inaudible sur de la parole, et seulement le temps
+/// de revenir à la cible.
+const VOICE_DRAIN_RATIO: f64 = 0.02;
 
 /// Opus frame size: one packet per 5 ms of voice, so compression does not add
 /// packetisation delay on top of the 5 ms transport interval.
@@ -185,6 +198,48 @@ where
     }
     eprintln!("Tampons audio fixes refusés, repli sur le défaut système");
     build(base)
+}
+
+/// Chooses the playback configuration: 48 kHz when the device offers it, so
+/// PipeWire/ALSA never insert their own resampler between our 16 kHz stream and
+/// the hardware (the graph runs at 48 kHz on typical Linux setups). Falls back
+/// to the system default when nothing else is available.
+fn preferred_output_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    fn rank(format: SampleFormat) -> u8 {
+        match format {
+            SampleFormat::F32 => 3,
+            SampleFormat::I16 => 2,
+            SampleFormat::U16 => 1,
+            _ => 0,
+        }
+    }
+
+    if let Ok(ranges) = device.supported_output_configs() {
+        let mut best: Option<cpal::SupportedStreamConfigRange> = None;
+        for range in ranges {
+            // Mono ou stéréo : inutile d'écrire sur des canaux surround.
+            if rank(range.sample_format()) == 0 || range.channels() > 2 {
+                continue;
+            }
+            if range.min_sample_rate().0 > 48_000 || range.max_sample_rate().0 < 48_000 {
+                continue;
+            }
+            let better = match best.as_ref() {
+                None => true,
+                Some(current) => rank(range.sample_format()) > rank(current.sample_format()),
+            };
+            if better {
+                best = Some(range);
+            }
+        }
+        if let Some(range) = best {
+            return Ok(range.with_sample_rate(cpal::SampleRate(48_000)));
+        }
+    }
+
+    device
+        .default_output_config()
+        .map_err(|e| format!("Configuration sortie audio impossible: {e}"))
 }
 
 /// Shared telemetry and controls for the wireless mic emitter.
@@ -617,9 +672,7 @@ where
     let device = host
         .default_output_device()
         .ok_or_else(|| "Aucun haut-parleur / sortie audio détecté".to_string())?;
-    let supported_config = device
-        .default_output_config()
-        .map_err(|e| format!("Configuration sortie audio impossible: {e}"))?;
+    let supported_config = preferred_output_config(&device)?;
 
     let sample_format = supported_config.sample_format();
     let config: StreamConfig = supported_config.into();
@@ -670,7 +723,7 @@ where
             .input_rate
             .load(Ordering::Relaxed)
             .clamp(8_000, 96_000);
-        let step = in_rate as f64 / out_rate as f64;
+        let mut step = in_rate as f64 / out_rate as f64;
         let mut sum_sq = 0.0_f64;
         // Une sous-urne ne produit plus un saut brutal : la voix s'éteint en
         // 4 ms et remonte de même quand les paquets reviennent.
@@ -685,17 +738,32 @@ where
             out_filter = Some((in_rate, BandFilter::low_pass(out_rate as f32, band_edge)));
         }
 
-        // Après une rafale Wi-Fi, on supprime le plus ancien pour rester en
-        // temps réel (la sirène, elle, n'est jamais supprimée).
-        while cons.occupied_len() > VOICE_MAX_BUFFER_SAMPLES {
-            let _ = cons.try_pop();
-        }
         let now = Instant::now();
         // Plancher choisi par l'utilisateur : la cible adaptative ne descend
         // jamais sous lui et s'y recale dès qu'il change.
         let prebuffer_floor = out_state.prebuffer_samples();
         if prebuffer_target < prebuffer_floor {
             prebuffer_target = prebuffer_floor;
+        }
+
+        // Filet de sécurité contre une accumulation sans fin.
+        while cons.occupied_len() > VOICE_MAX_BUFFER_SAMPLES {
+            let _ = cons.try_pop();
+        }
+        // Asservissement de la réserve : elle doit revenir vers la cible, sinon
+        // chaque rafale Wi-Fi laisse sa durée en retard permanent (le curseur
+        // « Tampon » ne pouvait alors plus rien changer).
+        let occupied = cons.occupied_len();
+        if occupied > prebuffer_target + VOICE_DRAIN_COARSE_SAMPLES {
+            // Une trame de 5 ms par remplissage : la réserve fond en quelques
+            // dizaines de millisecondes, sans coupure longue.
+            for _ in 0..VOICE_PREBUFFER_STEP {
+                let _ = cons.try_pop();
+            }
+        } else if occupied > prebuffer_target + VOICE_DRAIN_DEADBAND_SAMPLES {
+            // Zone fine : on consomme très légèrement plus vite jusqu'à la
+            // cible, sans jamais sauter d'échantillon.
+            step *= 1.0 + VOICE_DRAIN_RATIO;
         }
         if buffer_started && cons.occupied_len() == 0 {
             // Sous-urne : on ré-arme et on élargit la réserve (5 ms par incident).
@@ -1241,6 +1309,114 @@ mod tests {
         assert!(
             buffered >= minimal + Duration::from_millis(20),
             "elargir le tampon n'a pas ajoute la latence attendue: {minimal:?} puis {buffered:?}"
+        );
+    }
+
+    /// Son résiduel après l'arrêt du flux : il mesure directement ce que le
+    /// tampon de gigue garde en réserve au moment de l'arrêt.
+    fn measure_tail_latency(port: u16, bursty: bool) -> Duration {
+        let handle = start_receiver(port, 0.0, |_| {}).expect("sortie audio indisponible");
+        handle.state.set_prebuffer_ms(VOICE_PREBUFFER_MIN_MS);
+        thread::sleep(Duration::from_millis(200));
+
+        let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, Application::Voip)
+            .expect("encodeur Opus");
+        encoder
+            .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
+            .unwrap();
+        let mut packet = vec![0u8; 512];
+        let mut datagrams: Vec<Vec<u8>> = Vec::new();
+        for frame in 0..1200u32 {
+            let samples: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+                .map(|i| {
+                    let n = frame as usize * OPUS_FRAME_SAMPLES + i;
+                    let t = n as f32 / AUDIO_SAMPLE_RATE as f32;
+                    ((TAU * 1_000.0 * t).sin() * 0.6 * i16::MAX as f32) as i16
+                })
+                .collect();
+            let len = encoder
+                .encode(&samples, &mut packet)
+                .expect("encodage Opus");
+            let mut datagram = Vec::new();
+            encode_opus_into(frame, AUDIO_SAMPLE_RATE, &packet[..len], &mut datagram);
+            datagrams.push(datagram);
+        }
+
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let step = Duration::from_micros(5_000);
+        let start = Instant::now();
+        let push = |sock: &UdpSocket, idx: usize| {
+            let due = start + step * idx as u32;
+            let wait = due.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                thread::sleep(wait);
+            }
+            sock.send_to(&datagrams[idx], ("127.0.0.1", port)).unwrap();
+        };
+
+        // 1 s de flux propre.
+        let mut sent = 0usize;
+        for _ in 0..200 {
+            push(&sender, sent);
+            sent += 1;
+        }
+        if bursty {
+            // Trous de 200 ms puis 200 ms de trames délivrées d'un coup : ce que
+            // fait une radio Wi-Fi qui se rendort entre deux rafales.
+            for _ in 0..4 {
+                thread::sleep(Duration::from_millis(200));
+                for _ in 0..40 {
+                    sender
+                        .send_to(&datagrams[sent], ("127.0.0.1", port))
+                        .unwrap();
+                    sent += 1;
+                }
+            }
+            // 3 s de flux redevenu propre : la réserve doit se résorber.
+            for _ in 0..600 {
+                push(&sender, sent);
+                sent += 1;
+            }
+        }
+
+        let stopped = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        while handle.state.rx_level() > 0.05 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let tail = Instant::now().duration_since(stopped);
+        handle.stop();
+        tail
+    }
+
+    #[test]
+    #[ignore = "mesure manuelle : nécessite une sortie audio"]
+    fn measure_jitter_buffer_recovery_after_a_wifi_burst() {
+        let clean = measure_tail_latency(45_741, false);
+        let bursty = measure_tail_latency(45_742, true);
+        println!(
+            "son résiduel après arrêt du flux : {:.1} ms sur lien propre, {:.1} ms après rafales puis 3 s de flux propre",
+            clean.as_secs_f64() * 1000.0,
+            bursty.as_secs_f64() * 1000.0
+        );
+        assert!(
+            bursty < clean + Duration::from_millis(40),
+            "la rafale Wi-Fi laisse une latence permanente: {clean:?} puis {bursty:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "mesure manuelle : nécessite une sortie audio"]
+    fn report_output_audio_config() {
+        let device = cpal::default_host()
+            .default_output_device()
+            .expect("sortie audio");
+        let config = preferred_output_config(&device).expect("configuration sortie");
+        println!(
+            "sortie retenue : {} Hz, {} canaux, {:?}",
+            config.sample_rate().0,
+            config.channels(),
+            config.sample_format()
         );
     }
 
