@@ -101,10 +101,13 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long we wait for the peer to answer a Ping.
 const PING_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Délai entre deux tentatives de réouverture d'un flux audio tombé en panne.
+const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Copies supplémentaires d'un paquet d'alarme et délai entre elles.
 const ALARM_EXTRA_COPIES: u32 = 2;
@@ -173,6 +176,8 @@ pub struct WirelessMicControllerRust {
     telemetry_epoch: Arc<AtomicU32>,
     /// Empêche deux Ping simultanés.
     ping_guard: AtomicBool,
+    /// Dernière tentative de réouverture d'un flux audio en panne.
+    last_audio_retry: Option<Instant>,
 }
 
 impl Default for WirelessMicControllerRust {
@@ -220,6 +225,7 @@ impl Default for WirelessMicControllerRust {
             telemetry_running: Arc::new(AtomicBool::new(false)),
             telemetry_epoch: Arc::new(AtomicU32::new(0)),
             ping_guard: AtomicBool::new(false),
+            last_audio_retry: None,
         }
     }
 }
@@ -278,24 +284,8 @@ impl qobject::WirelessMicController {
         }
 
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
-        let alarm_vol = *self.alarm_volume();
-        let qt_thread = self.qt_thread();
-
-        match start_receiver(port, alarm_vol, move |active| {
-            let _ = qt_thread.queue(move |mut qobj| {
-                qobj.as_mut().set_alarm_active(active);
-                let msg = if active {
-                    "ALARME DÉCLENCHÉE À DISTANCE !"
-                } else {
-                    "Alarme distante désactivée."
-                };
-                qobj.as_mut().set_status_text(QString::from(msg));
-            });
-        }) {
+        match self.as_mut().launch_receiver() {
             Ok(handle) => {
-                handle
-                    .state
-                    .set_prebuffer_ms(*self.receiver_prebuffer_ms() as u32);
                 self.as_mut().rust_mut().receiver = Some(handle);
                 self.as_mut().set_receiver_running(true);
                 self.as_mut().set_status_text(QString::from(&format!(
@@ -506,6 +496,117 @@ impl qobject::WirelessMicController {
         });
     }
 
+    /// Ouvre le récepteur avec les réglages courants de l'interface.
+    fn launch_receiver(self: Pin<&mut Self>) -> Result<ReceiverHandle, String> {
+        let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let alarm_vol = *self.alarm_volume();
+        let prebuffer = *self.receiver_prebuffer_ms() as u32;
+        let qt_thread = self.qt_thread();
+
+        let handle = start_receiver(port, alarm_vol, move |active| {
+            let _ = qt_thread.queue(move |mut qobj| {
+                qobj.as_mut().set_alarm_active(active);
+                let msg = if active {
+                    "ALARME DÉCLENCHÉE À DISTANCE !"
+                } else {
+                    "Alarme distante désactivée."
+                };
+                qobj.as_mut().set_status_text(QString::from(msg));
+            });
+        })?;
+        handle.state.set_prebuffer_ms(prebuffer);
+        Ok(handle)
+    }
+
+    /// Ouvre l'émetteur avec les réglages courants de l'interface.
+    fn launch_emitter(self: Pin<&mut Self>) -> Result<EmitterHandle, String> {
+        let target = self.target_ip().to_string();
+        let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
+        let device_name = list_input_devices()
+            .get(*self.microphone_index() as usize)
+            .cloned();
+        start_emitter(
+            &target,
+            port,
+            transmitting,
+            *self.mic_gain(),
+            *self.feedback_suppressor(),
+            device_name.as_deref(),
+        )
+    }
+
+    /// Rouvre un flux audio tombé en panne (périphérique débranché ou suspendu,
+    /// sortie par défaut changée, casque Bluetooth reconnecté…). Sans cela, une
+    /// seule erreur ALSA laissait l'application muette jusqu'à son redémarrage.
+    /// Si le périphérique est encore absent, on réessaie chaque seconde.
+    fn recover_audio(mut self: Pin<&mut Self>) {
+        let rx_down = *self.receiver_running()
+            && self
+                .rust()
+                .receiver
+                .as_ref()
+                .is_none_or(|r| r.state.stream_failed());
+        let tx_down = *self.emitter_running()
+            && self
+                .rust()
+                .emitter
+                .as_ref()
+                .is_none_or(|e| e.state.stream_failed());
+        if !rx_down && !tx_down {
+            return;
+        }
+
+        let now = Instant::now();
+        if self
+            .rust()
+            .last_audio_retry
+            .is_some_and(|last| now.duration_since(last) < AUDIO_RETRY_INTERVAL)
+        {
+            return;
+        }
+        self.as_mut().rust_mut().last_audio_retry = Some(now);
+
+        if rx_down {
+            if let Some(handle) = self.as_mut().rust_mut().receiver.take() {
+                handle.stop();
+            }
+            let alarm = *self.alarm_active();
+            match self.as_mut().launch_receiver() {
+                Ok(handle) => {
+                    // Une sirène en cours ne doit pas s'éteindre à la reconnexion.
+                    handle.state.set_alarm_active(alarm);
+                    self.as_mut().rust_mut().receiver = Some(handle);
+                    self.as_mut()
+                        .set_status_text(QString::from("Sortie audio rétablie."));
+                }
+                Err(_) => {
+                    self.as_mut().set_status_text(QString::from(
+                        "Sortie audio perdue — nouvelle tentative…",
+                    ));
+                }
+            }
+        }
+
+        if tx_down {
+            if let Some(handle) = self.as_mut().rust_mut().emitter.take() {
+                handle.stop();
+            }
+            match self.as_mut().launch_emitter() {
+                Ok(handle) => {
+                    self.as_mut().rust_mut().emitter = Some(handle);
+                    self.as_mut()
+                        .set_status_text(QString::from("Micro rétabli."));
+                }
+                Err(_) => {
+                    self.as_mut().set_status_text(QString::from(
+                        "Micro perdu — nouvelle tentative…",
+                    ));
+                }
+            }
+        }
+    }
+
     fn ensure_telemetry_thread(self: Pin<&mut Self>) {
         let flag = Arc::clone(&self.rust().telemetry_running);
         let epoch = Arc::clone(&self.rust().telemetry_epoch);
@@ -552,6 +653,7 @@ impl qobject::WirelessMicController {
                         qobj.as_mut().set_tx_packets(tx_cnt);
                         qobj.as_mut().set_rx_level(rx_lvl);
                         qobj.as_mut().set_rx_packets(rx_cnt);
+                        qobj.as_mut().recover_audio();
                     })
                     .is_err()
                 {
