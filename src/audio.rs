@@ -2,7 +2,7 @@ use crate::protocol::{
     decode_packet, encode_opus_into, encode_packet, is_newer_sequence, Packet, AUDIO_SAMPLE_RATE,
     MAX_AUDIO_SAMPLES_PER_PACKET,
 };
-use audiopus::coder::{Decoder, Encoder};
+use audiopus::coder::{Decoder, Encoder, GenericCtl};
 use audiopus::{Application, Bitrate, Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
@@ -404,7 +404,7 @@ impl FeedbackSuppressor {
 
 /// Butterworth section Qs for a 4th- and a 6th-order response.
 const BUTTERWORTH_4TH_Q: [f32; 2] = [0.541_196, 1.306_563];
-const BUTTERWORTH_6TH_Q: [f32; 3] = [0.517_638, 0.707_107, 1.931_852];
+const BUTTERWORTH_6TH_Q: [f32; 3] = [0.517_638, std::f32::consts::FRAC_1_SQRT_2, 1.931_852];
 
 /// Cascaded biquads shaping the voice band. A single biquad only rolls off
 /// 12 dB/octave, which lets too much of the out-of-band content fold back into
@@ -457,6 +457,38 @@ fn soft_clip(x: f32) -> f32 {
         // Dépasse rarement 1 : la courbe sature sans jamais l'atteindre.
         let over = (ax - KNEE) / (1.0 - KNEE);
         x.signum() * (KNEE + (1.0 - KNEE) * (over / (1.0 + over)))
+    }
+}
+
+/// Fenêtre dans laquelle les paquets doivent reprendre pour qu'un tampon vide
+/// compte comme une sous-urne de gigue (et non comme une fin de parole).
+const UNDERRUN_RESUME_WINDOW: Duration = Duration::from_millis(150);
+
+/// Distingue une vraie sous-urne de gigue Wi-Fi d'un simple silence.
+///
+/// Quand l'émetteur est en Push-to-Talk, relâcher la touche arrête les paquets
+/// et vide le tampon du récepteur : ce n'est pas un incident réseau. Compter
+/// chaque relâchement comme une sous-urne gonflait la réserve de 5 ms à chaque
+/// phrase (jusqu'à 30 ms). Le tampon vide est donc seulement *mémorisé* ; il ne
+/// compte que si des échantillons reviennent presque aussitôt.
+#[derive(Default)]
+struct UnderrunTracker {
+    emptied_at: Option<Instant>,
+}
+
+impl UnderrunTracker {
+    /// Le tampon vient de se vider en pleine lecture.
+    fn buffer_emptied(&mut self, now: Instant) {
+        self.emptied_at.get_or_insert(now);
+    }
+
+    /// Des échantillons sont à nouveau disponibles : renvoie `true` s'il s'agit
+    /// de la reprise d'une vraie sous-urne.
+    fn samples_available(&mut self, now: Instant) -> bool {
+        match self.emptied_at.take() {
+            Some(at) => now.duration_since(at) <= UNDERRUN_RESUME_WINDOW,
+            None => false,
+        }
     }
 }
 
@@ -1038,6 +1070,7 @@ where
     // Wi-Fi provoque des sous-urnes, et redescend quand le réseau est stable.
     let mut prebuffer_target = VOICE_PREBUFFER_SAMPLES;
     let mut last_underrun: Option<Instant> = None;
+    let mut underruns = UnderrunTracker::default();
     let mut last_decay = Instant::now();
     let mut buffer_started = false;
 
@@ -1096,8 +1129,13 @@ where
             step *= 1.0 + VOICE_DRAIN_RATIO;
         }
         if buffer_started && cons.occupied_len() == 0 {
-            // Sous-urne : on ré-arme et on élargit la réserve (5 ms par incident).
+            // Tampon vide : on ré-arme. On ne sait pas encore s'il s'agit de
+            // gigue ou d'une fin de parole (PTT relâché) : la réserve ne sera
+            // élargie que si les paquets reprennent tout de suite.
             buffer_started = false;
+            underruns.buffer_emptied(now);
+        } else if !buffer_started && cons.occupied_len() > 0 && underruns.samples_available(now) {
+            // Reprise rapide : vraie sous-urne, on élargit la réserve (5 ms).
             prebuffer_target =
                 (prebuffer_target + VOICE_PREBUFFER_STEP).min(VOICE_MAX_PREBUFFER_SAMPLES);
             last_underrun = Some(now);
@@ -1176,7 +1214,7 @@ where
                     let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
                     move |data: &mut [f32], _| {
                         let frames = data.len() / channels;
-                        (*fill.lock().unwrap())(frames, &mut scratch_mono);
+                        (*fill.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))(frames, &mut scratch_mono);
                         for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
                             let s = scratch_mono[i];
                             frame.fill(s);
@@ -1193,7 +1231,7 @@ where
                     let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
                     move |data: &mut [i16], _| {
                         let frames = data.len() / channels;
-                        (*fill.lock().unwrap())(frames, &mut scratch_mono);
+                        (*fill.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))(frames, &mut scratch_mono);
                         for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
                             let s = (scratch_mono[i] * i16::MAX as f32) as i16;
                             frame.fill(s);
@@ -1210,7 +1248,7 @@ where
                     let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
                     move |data: &mut [u16], _| {
                         let frames = data.len() / channels;
-                        (*fill.lock().unwrap())(frames, &mut scratch_mono);
+                        (*fill.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))(frames, &mut scratch_mono);
                         for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
                             let s = ((scratch_mono[i] * 0.5 + 0.5) * u16::MAX as f32) as u16;
                             frame.fill(s);
@@ -1279,9 +1317,15 @@ where
                                 if !fresh {
                                     continue;
                                 }
+                                // `seq == 0` : l'émetteur a redémarré. Le décodeur
+                                // repart d'un état propre et aucun trou n'est comblé.
+                                let restarted = seq == 0 && last_seq.is_some_and(|prev| prev != 0);
+                                if restarted {
+                                    let _ = decoder.reset_state();
+                                }
                                 // Trou de gigue : le codec comble les trames
                                 // manquantes (PLC) au lieu de laisser un blanc.
-                                if let Some(prev) = last_seq {
+                                if let Some(prev) = last_seq.filter(|_| !restarted) {
                                     let gap = seq.wrapping_sub(prev);
                                     for _ in 1..gap.min(4) {
                                         if let Ok(n) = decoder.decode(
@@ -1811,5 +1855,31 @@ mod tests {
         let port = silent.local_addr().unwrap().port();
         let err = ping_target("127.0.0.1", port, Duration::from_millis(100)).unwrap_err();
         assert!(err.contains("Aucune réponse"), "message inattendu: {err}");
+    }
+
+    #[test]
+    fn push_to_talk_release_is_not_counted_as_an_underrun() {
+        let t0 = Instant::now();
+        let mut tracker = UnderrunTracker::default();
+        // Le tampon se vide quand la touche est relâchée…
+        tracker.buffer_emptied(t0);
+        // …et les paquets ne reviennent que 3 s plus tard (nouvelle phrase).
+        assert!(!tracker.samples_available(t0 + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn quick_resume_after_an_empty_buffer_is_a_real_underrun() {
+        let t0 = Instant::now();
+        let mut tracker = UnderrunTracker::default();
+        tracker.buffer_emptied(t0);
+        assert!(tracker.samples_available(t0 + Duration::from_millis(40)));
+        // L'incident est consommé : pas de double comptage.
+        assert!(!tracker.samples_available(t0 + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn samples_without_a_prior_empty_buffer_are_not_an_underrun() {
+        let mut tracker = UnderrunTracker::default();
+        assert!(!tracker.samples_available(Instant::now()));
     }
 }

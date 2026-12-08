@@ -98,13 +98,27 @@ use crate::protocol::{detect_local_ip, Packet, DEFAULT_UDP_PORT};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 /// How long we wait for the peer to answer a Ping.
 const PING_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Copies supplémentaires d'un paquet d'alarme et délai entre elles.
+const ALARM_EXTRA_COPIES: u32 = 2;
+const ALARM_COPY_SPACING: Duration = Duration::from_millis(40);
+
+/// Renvoie le paquet d'alarme en arrière-plan (jamais sur le fil Qt).
+fn send_alarm_repeats(target: String, port: u16, active: bool) {
+    thread::spawn(move || {
+        for _ in 0..ALARM_EXTRA_COPIES {
+            thread::sleep(ALARM_COPY_SPACING);
+            let _ = send_control_packet(&target, port, &Packet::Alarm { active });
+        }
+    });
+}
 
 pub struct WirelessMicControllerRust {
     local_ip: QString,
@@ -153,6 +167,10 @@ pub struct WirelessMicControllerRust {
     emitter: Option<EmitterHandle>,
     receiver: Option<ReceiverHandle>,
     telemetry_running: Arc<AtomicBool>,
+    /// Numéro de génération du fil de télémétrie : un nouveau fil invalide
+    /// l'ancien, ce qui évite d'en cumuler deux si on arrête puis relance
+    /// l'émetteur en moins de 50 ms.
+    telemetry_epoch: Arc<AtomicU32>,
     /// Empêche deux Ping simultanés.
     ping_guard: AtomicBool,
 }
@@ -200,6 +218,7 @@ impl Default for WirelessMicControllerRust {
             emitter: None,
             receiver: None,
             telemetry_running: Arc::new(AtomicBool::new(false)),
+            telemetry_epoch: Arc::new(AtomicU32::new(0)),
             ping_guard: AtomicBool::new(false),
         }
     }
@@ -399,6 +418,10 @@ impl qobject::WirelessMicController {
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
         match send_control_packet(&target, port, &Packet::Alarm { active: next }) {
             Ok(()) => {
+                // UDP ne garantit rien et le Wi-Fi perd des datagrammes : pour un
+                // signal de sécurité, deux copies suivent, très légèrement
+                // espacées. Le récepteur ignore les doublons.
+                send_alarm_repeats(target.clone(), port, next);
                 self.as_mut().set_remote_alarm_sent(next);
                 let msg = if next {
                     format!("Signal ALARME envoyé à {target}:{port}")
@@ -485,16 +508,14 @@ impl qobject::WirelessMicController {
 
     fn ensure_telemetry_thread(self: Pin<&mut Self>) {
         let flag = Arc::clone(&self.rust().telemetry_running);
-        if flag
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
+        let epoch = Arc::clone(&self.rust().telemetry_epoch);
+        flag.store(true, Ordering::SeqCst);
+        // Nouvelle génération : tout fil de télémétrie plus ancien s'arrête.
+        let generation = epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
 
         let qt_thread = self.qt_thread();
         thread::spawn(move || {
-            while flag.load(Ordering::Relaxed) {
+            while flag.load(Ordering::Relaxed) && epoch.load(Ordering::Relaxed) == generation {
                 thread::sleep(Duration::from_millis(50));
                 if qt_thread
                     .queue(|mut qobj| {
