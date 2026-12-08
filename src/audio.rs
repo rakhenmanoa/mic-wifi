@@ -481,6 +481,21 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// Gestionnaire d'erreur des flux `cpal`. Une panne (périphérique débranché,
+/// sortie par défaut changée, mise en veille d'un casque Bluetooth…) fait
+/// déclencher l'erreur à chaque cycle audio : on la mémorise une fois, avec une
+/// seule trace dans le terminal, pour que l'application relance le flux.
+fn stream_error_handler(
+    failed: Arc<AtomicBool>,
+    label: &'static str,
+) -> impl FnMut(cpal::StreamError) + Send + 'static {
+    move |err| {
+        if !failed.swap(true, Ordering::Relaxed) {
+            eprintln!("Erreur flux audio {label}: {err}");
+        }
+    }
+}
+
 /// Fenêtre dans laquelle les paquets doivent reprendre pour qu'un tampon vide
 /// compte comme une sous-urne de gigue (et non comme une fin de parole).
 const UNDERRUN_RESUME_WINDOW: Duration = Duration::from_millis(150);
@@ -586,6 +601,8 @@ pub struct EmitterState {
     pub tx_packets: AtomicU64,
     /// Suppresseur de réaction (larsen) activé depuis l'interface.
     pub feedback_suppressor: AtomicBool,
+    /// Le flux micro est tombé en panne : il faut le rouvrir.
+    pub stream_failed: Arc<AtomicBool>,
 }
 
 impl EmitterState {
@@ -597,6 +614,7 @@ impl EmitterState {
             mic_level_bits: AtomicU32::new(0.0_f32.to_bits()),
             tx_packets: AtomicU64::new(0),
             feedback_suppressor: AtomicBool::new(true),
+            stream_failed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -619,6 +637,10 @@ impl EmitterState {
 
     pub fn tx_packets(&self) -> u64 {
         self.tx_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn stream_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Relaxed)
     }
 }
 
@@ -648,6 +670,8 @@ pub struct ReceiverState {
     /// stable supporte la valeur minimale ; sur Wi-Fi instable, l'augmenter
     /// échange un peu de latence contre beaucoup moins de coupures.
     pub prebuffer_ms: AtomicU32,
+    /// Le flux de sortie est tombé en panne : il faut le rouvrir.
+    pub stream_failed: Arc<AtomicBool>,
 }
 
 impl ReceiverState {
@@ -660,6 +684,7 @@ impl ReceiverState {
             rx_packets: AtomicU64::new(0),
             input_rate: AtomicU32::new(AUDIO_SAMPLE_RATE),
             prebuffer_ms: AtomicU32::new(VOICE_PREBUFFER_MS),
+            stream_failed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -695,6 +720,10 @@ impl ReceiverState {
 
     pub fn rx_packets(&self) -> u64 {
         self.rx_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn stream_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Relaxed)
     }
 }
 
@@ -875,9 +904,6 @@ pub fn start_emitter(
     state.set_transmitting(initial_transmitting);
     state.set_feedback_suppressor(suppress_feedback);
 
-    let err_fn = |err| {
-        eprintln!("Erreur flux audio micro: {err}");
-    };
 
     let state_cb = Arc::clone(&state);
     let mut seq: u32 = 0;
@@ -1012,7 +1038,7 @@ pub fn start_emitter(
                         }
                     }
                 },
-                err_fn,
+                stream_error_handler(Arc::clone(&state.stream_failed), "micro"),
                 None,
             ),
             SampleFormat::I16 => device.build_input_stream(
@@ -1027,7 +1053,7 @@ pub fn start_emitter(
                         }
                     }
                 },
-                err_fn,
+                stream_error_handler(Arc::clone(&state.stream_failed), "micro"),
                 None,
             ),
             SampleFormat::U16 => device.build_input_stream(
@@ -1042,7 +1068,7 @@ pub fn start_emitter(
                         }
                     }
                 },
-                err_fn,
+                stream_error_handler(Arc::clone(&state.stream_failed), "micro"),
                 None,
             ),
             _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
@@ -1100,9 +1126,6 @@ where
     let (mut prod, mut cons) = rb.split();
 
     let out_state = Arc::clone(&state);
-    let err_fn = |err| {
-        eprintln!("Erreur flux audio sortie: {err}");
-    };
 
     let mut resample_acc: f64 = 0.0;
     let mut current_sample: f32 = 0.0;
@@ -1268,7 +1291,7 @@ where
                         }
                     }
                 },
-                err_fn,
+                stream_error_handler(Arc::clone(&state.stream_failed), "sortie"),
                 None,
             ),
             SampleFormat::I16 => device.build_output_stream(
@@ -1285,7 +1308,7 @@ where
                         }
                     }
                 },
-                err_fn,
+                stream_error_handler(Arc::clone(&state.stream_failed), "sortie"),
                 None,
             ),
             SampleFormat::U16 => device.build_output_stream(
@@ -1302,7 +1325,7 @@ where
                         }
                     }
                 },
-                err_fn,
+                stream_error_handler(Arc::clone(&state.stream_failed), "sortie"),
                 None,
             ),
             _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
@@ -2121,6 +2144,18 @@ mod tests {
             assert!(sung.mean_duck > 0.99, "{f0} Hz : gain réduit à {:.2}", sung.mean_duck);
             assert!(sung.tail_rms > 0.09, "{f0} Hz : voix atténuée à {:.4}", sung.tail_rms);
         }
+    }
+
+    #[test]
+    fn a_stream_error_is_remembered_so_the_stream_can_be_reopened() {
+        let failed = Arc::new(AtomicBool::new(false));
+        let mut handler = stream_error_handler(Arc::clone(&failed), "sortie");
+        assert!(!failed.load(Ordering::Relaxed));
+        handler(cpal::StreamError::DeviceNotAvailable);
+        assert!(failed.load(Ordering::Relaxed));
+        // Les erreurs répétées (une par cycle audio) restent sans effet de bord.
+        handler(cpal::StreamError::DeviceNotAvailable);
+        assert!(failed.load(Ordering::Relaxed));
     }
 
     #[cfg(unix)]
