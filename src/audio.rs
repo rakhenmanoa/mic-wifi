@@ -174,6 +174,8 @@ struct FeedbackSuppressor {
     /// Secondes de maintien restantes pour chaque coupe-bande.
     holds: Vec<f32>,
     env_alpha: f32,
+    /// Réduction de gain automatique pendant un larsen (1,0 = aucun).
+    duck: f32,
     /// Bande suivie par le compteur de passages par zéro.
     crossing_band: usize,
     crossing_prev: f32,
@@ -189,13 +191,18 @@ struct FeedbackSuppressor {
 /// Écart entre deux bandes d'analyse : 1/6 d'octave.
 const SUPPRESSOR_BAND_RATIO: f32 = 1.122_462;
 const SUPPRESSOR_DETECTOR_Q: f32 = 8.0;
-/// Coupe-bande à Q 30 : environ 1/10 d'octave de large, inaudible sur la voix.
-const SUPPRESSOR_NOTCH_Q: f32 = 30.0;
+/// Coupe-bande moins étroit (Q 15) : un larsen sur un gros haut-parleur
+/// dérive légèrement en fréquence, un notch trop fin le manquerait.
+const SUPPRESSOR_NOTCH_Q: f32 = 15.0;
 /// Fenêtre de mesure de la fréquence du sifflement (passages par zéro).
-const SUPPRESSOR_MEASURE_SECS: f32 = 0.1;
+const SUPPRESSOR_MEASURE_SECS: f32 = 0.06;
+/// Réduction maximale du gain micro pendant un larsen.
+const SUPPRESSOR_DUCK_MIN: f32 = 0.35;
+/// Temps de retour du gain après la fin du larsen (s).
+const SUPPRESSOR_DUCK_RECOVER_SECS: f32 = 3.0;
 /// Durée de sifflement continu avant d'engager un coupe-bande : un peu plus que
 /// la fenêtre de mesure pour que la fréquence soit connue avant d'agir.
-const SUPPRESSOR_ENGAGE_SECS: f32 = 0.12;
+const SUPPRESSOR_ENGAGE_SECS: f32 = 0.08;
 /// Maintien d'un coupe-bande après la dernière détection : assez long pour ne
 /// pas libérer la raie et la laisser siffler à nouveau toutes les secondes.
 const SUPPRESSOR_RELEASE_SECS: f32 = 15.0;
@@ -203,14 +210,17 @@ const SUPPRESSOR_RELEASE_SECS: f32 = 15.0;
 const SUPPRESSOR_ENV_SECS: f32 = 0.02;
 /// Part de l'énergie totale qu'une bande doit concentrer : un sifflement en
 /// concentre presque tout, la parole et le bruit en répartissent beaucoup moins.
-const SUPPRESSOR_DOMINANCE: f32 = 0.5;
+/// Abaissé à 0.4 pour les gros HP dont le larsen se mélange au signal utile.
+const SUPPRESSOR_DOMINANCE: f32 = 0.4;
 /// Niveau minimal (-55 dBFS) pour ne pas déclencher sur le souffle.
 const SUPPRESSOR_MIN_LEVEL: f32 = 3.0e-6;
 
 impl FeedbackSuppressor {
     fn new(rate: f32) -> Self {
         let mut centers = Vec::new();
-        let mut freq = 150.0_f32;
+        // On descend jusqu'à 60 Hz : les gros haut-parleurs font réagir la pièce
+        // sur les modes graves, et un larsen peut démarrer dans les basses.
+        let mut freq = 60.0_f32;
         while freq < 6_800.0 && freq < rate * 0.45 {
             centers.push(freq);
             freq *= SUPPRESSOR_BAND_RATIO;
@@ -231,6 +241,7 @@ impl FeedbackSuppressor {
             notches: vec![None; band_count],
             holds: vec![0.0; band_count],
             env_alpha: 1.0 / (SUPPRESSOR_ENV_SECS * rate),
+            duck: 1.0,
             crossing_band: usize::MAX,
             crossing_prev: 0.0,
             crossing_first: 0,
@@ -308,6 +319,12 @@ impl FeedbackSuppressor {
         self.sustain = 0;
         self.total_env = 0.0;
         self.envelope.iter_mut().for_each(|e| *e = 0.0);
+        self.duck = 1.0;
+    }
+
+    /// Niveau de réduction de gain à appliquer pendant un larsen.
+    pub fn duck(&self) -> f32 {
+        self.duck
     }
 
     #[inline]
@@ -337,8 +354,6 @@ impl FeedbackSuppressor {
             if self.sustain >= self.engage_samples {
                 if self.notches[best].is_none() {
                     let band_center = self.centers[best];
-                    // La mesure fine prime ; l'interpolation ne sert que si elle
-                    // n'est pas encore disponible ou sort de la bande.
                     let measured = self.measured_freq;
                     let frequency = if measured > band_center * 0.9
                         && measured < band_center * 1.111
@@ -352,6 +367,8 @@ impl FeedbackSuppressor {
                 }
                 self.holds[best] = SUPPRESSOR_RELEASE_SECS;
                 self.sustain = 0;
+                // Réduction de gain pour casser la boucle sur les gros HP.
+                self.duck = SUPPRESSOR_DUCK_MIN;
             }
         } else {
             self.sustain = 0;
@@ -360,6 +377,15 @@ impl FeedbackSuppressor {
         }
 
         let tick = 1.0 / self.rate;
+
+        // Retour progressif du gain vers 1,0 quand le larsen s'est tu.
+        let recover = 1.0 - SUPPRESSOR_DUCK_MIN;
+        self.duck += (1.0 - self.duck) * (tick / SUPPRESSOR_DUCK_RECOVER_SECS) * recover;
+        self.duck = self.duck.clamp(SUPPRESSOR_DUCK_MIN, 1.0);
+        // Si un coupe-bande est encore actif, on garde la réduction.
+        if self.notches.iter().any(|n| n.is_some()) {
+            self.duck = self.duck.min(0.6);
+        }
         let mut y = x;
         for index in 0..self.notches.len() {
             if self.holds[index] > 0.0 {
@@ -811,6 +837,9 @@ pub fn start_emitter(
         }
         let gain = f32::from_bits(state_cb.mic_gain_bits.load(Ordering::Relaxed));
         let suppress = state_cb.feedback_suppressor.load(Ordering::Relaxed);
+        // Réduction de gain calculée au bloc précédent : un larsen fait baisser
+        // le gain micro pour casser la boucle sur les gros haut-parleurs.
+        let duck = suppressor.duck();
 
         // Filtres en place dans un tampon réutilisé : aucune allocation dans
         // le callback audio. Le gain est appliqué ici pour que le détecteur de
@@ -819,7 +848,7 @@ pub fn start_emitter(
         if suppress {
             filtered.extend(
                 mono.iter()
-                    .map(|&s| suppressor.process(anti_alias.process(dc_block.process(s))) * gain),
+                    .map(|&s| suppressor.process(anti_alias.process(dc_block.process(s))) * gain * duck),
             );
         } else {
             suppressor.clear();
