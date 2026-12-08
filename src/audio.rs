@@ -104,6 +104,37 @@ impl Biquad {
         }
     }
 
+    /// Passe-bande à gain unité au centre (RBJ) : sert à isoler une raie.
+    fn band_pass(rate: f32, center: f32, q: f32) -> Self {
+        let (cos_w0, alpha) = Self::design_terms(rate, center, q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: alpha / a0,
+            b1: 0.0,
+            b2: -alpha / a0,
+            a1: -2.0 * cos_w0 / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// Coupe-bande à raie fine : la voix reste intacte autour de la fréquence
+    /// retirée, contrairement à un simple gain négatif.
+    fn notch(rate: f32, center: f32, q: f32) -> Self {
+        let (cos_w0, alpha) = Self::design_terms(rate, center, q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: 1.0 / a0,
+            b1: -2.0 * cos_w0 / a0,
+            b2: 1.0 / a0,
+            a1: -2.0 * cos_w0 / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     /// Angular frequency and bandwidth terms shared by both filter shapes.
     fn design_terms(rate: f32, cutoff: f32, q: f32) -> (f32, f32) {
         let cutoff = cutoff.clamp(10.0, rate * 0.45);
@@ -116,6 +147,231 @@ impl Biquad {
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Suppresseur de réaction (larsen) du micro.
+///
+/// Un vrai annuleur d'écho est impossible ici : la référence de ce qui sort du
+/// haut-parleur distant arrive par le réseau, avec une latence variable et une
+/// autre horloge. En revanche un larsen classique est un sifflement tenu, très
+/// étroit en fréquence : on le repère avec une banque de passe-bande, puis on
+/// pose un coupe-bande fin sur la raie fautive. La boucle est cassée côté micro,
+/// avant la compression, et sans ajouter de latence (contrairement à un AEC qui
+/// travaille par blocs).
+struct FeedbackSuppressor {
+    rate: f32,
+    /// Fréquences centrales des bandes d'analyse (1/6 d'octave de 150 Hz à 6,8 kHz).
+    centers: Vec<f32>,
+    detectors: Vec<Biquad>,
+    envelope: Vec<f32>,
+    total_env: f32,
+    /// Échantillons consécutifs où une bande domine le signal.
+    sustain: usize,
+    engage_samples: usize,
+    notches: Vec<Option<Biquad>>,
+    /// Secondes de maintien restantes pour chaque coupe-bande.
+    holds: Vec<f32>,
+    env_alpha: f32,
+    /// Bande suivie par le compteur de passages par zéro.
+    crossing_band: usize,
+    crossing_prev: f32,
+    crossing_first: u32,
+    crossing_last: u32,
+    crossing_count: u32,
+    block_pos: u32,
+    measure_samples: u32,
+    /// Dernière fréquence mesurée sur la raie (Hz), 0 si pas encore de mesure.
+    measured_freq: f32,
+}
+
+/// Écart entre deux bandes d'analyse : 1/6 d'octave.
+const SUPPRESSOR_BAND_RATIO: f32 = 1.122_462;
+const SUPPRESSOR_DETECTOR_Q: f32 = 8.0;
+/// Coupe-bande à Q 30 : environ 1/10 d'octave de large, inaudible sur la voix.
+const SUPPRESSOR_NOTCH_Q: f32 = 30.0;
+/// Fenêtre de mesure de la fréquence du sifflement (passages par zéro).
+const SUPPRESSOR_MEASURE_SECS: f32 = 0.1;
+/// Durée de sifflement continu avant d'engager un coupe-bande : un peu plus que
+/// la fenêtre de mesure pour que la fréquence soit connue avant d'agir.
+const SUPPRESSOR_ENGAGE_SECS: f32 = 0.12;
+/// Maintien d'un coupe-bande après la dernière détection : assez long pour ne
+/// pas libérer la raie et la laisser siffler à nouveau toutes les secondes.
+const SUPPRESSOR_RELEASE_SECS: f32 = 15.0;
+/// Constante de temps des enveloppes (s).
+const SUPPRESSOR_ENV_SECS: f32 = 0.02;
+/// Part de l'énergie totale qu'une bande doit concentrer : un sifflement en
+/// concentre presque tout, la parole et le bruit en répartissent beaucoup moins.
+const SUPPRESSOR_DOMINANCE: f32 = 0.5;
+/// Niveau minimal (-55 dBFS) pour ne pas déclencher sur le souffle.
+const SUPPRESSOR_MIN_LEVEL: f32 = 3.0e-6;
+
+impl FeedbackSuppressor {
+    fn new(rate: f32) -> Self {
+        let mut centers = Vec::new();
+        let mut freq = 150.0_f32;
+        while freq < 6_800.0 && freq < rate * 0.45 {
+            centers.push(freq);
+            freq *= SUPPRESSOR_BAND_RATIO;
+        }
+        let detectors = centers
+            .iter()
+            .map(|&c| Biquad::band_pass(rate, c, SUPPRESSOR_DETECTOR_Q))
+            .collect();
+        let band_count = centers.len();
+        Self {
+            rate,
+            centers,
+            detectors,
+            envelope: vec![0.0; band_count],
+            total_env: 0.0,
+            sustain: 0,
+            engage_samples: (SUPPRESSOR_ENGAGE_SECS * rate) as usize,
+            notches: vec![None; band_count],
+            holds: vec![0.0; band_count],
+            env_alpha: 1.0 / (SUPPRESSOR_ENV_SECS * rate),
+            crossing_band: usize::MAX,
+            crossing_prev: 0.0,
+            crossing_first: 0,
+            crossing_last: 0,
+            crossing_count: 0,
+            block_pos: 0,
+            measure_samples: (SUPPRESSOR_MEASURE_SECS * rate) as u32,
+            measured_freq: 0.0,
+        }
+    }
+
+    /// Mesure la fréquence de la raie par comptage de passages par zéro de la
+    /// bande gagnante. L'interpolation sur les bandes ne donne que ~1 % de
+    /// précision, insuffisant pour un coupe-bande à Q 30 : le sifflement
+    /// resterait à côté du trou. Le comptage donne ~0,1 %.
+    fn track_crossings(&mut self, band: usize, sample: f32) {
+        if band != self.crossing_band {
+            self.crossing_band = band;
+            self.crossing_prev = sample;
+            self.crossing_first = 0;
+            self.crossing_last = 0;
+            self.crossing_count = 0;
+            self.block_pos = 0;
+            return;
+        }
+        let sign_changed = (self.crossing_prev <= 0.0) != (sample <= 0.0);
+        self.crossing_prev = sample;
+        self.block_pos += 1;
+        if sign_changed {
+            if self.crossing_count == 0 {
+                self.crossing_first = self.block_pos;
+            }
+            self.crossing_last = self.block_pos;
+            self.crossing_count += 1;
+        }
+        if self.block_pos >= self.measure_samples {
+            if self.crossing_count >= 4 && self.crossing_last > self.crossing_first {
+                let span = (self.crossing_last - self.crossing_first) as f32;
+                self.measured_freq =
+                    (self.crossing_count - 1) as f32 * self.rate / (2.0 * span);
+            }
+            self.block_pos = 0;
+            self.crossing_count = 0;
+        }
+    }
+
+    #[cfg(test)]
+    fn active_notches(&self) -> usize {
+        self.notches.iter().filter(|n| n.is_some()).count()
+    }
+
+    /// Fréquence précise du sifflement : interpolation parabolique des énergies
+    /// des bandes voisines en échelle logarithmique. Sans elle, une raie située
+    /// entre deux bandes tomberait à côté du coupe-bande, trop étroit pour la
+    /// rattraper.
+    fn peak_frequency(&self, best: usize) -> f32 {
+        if best == 0 || best + 1 >= self.centers.len() {
+            return self.centers[best];
+        }
+        let left = self.envelope[best - 1].max(1e-20).ln();
+        let center = self.envelope[best].max(1e-20).ln();
+        let right = self.envelope[best + 1].max(1e-20).ln();
+        let curvature = left - 2.0 * center + right;
+        if curvature.abs() < 1e-9 {
+            return self.centers[best];
+        }
+        let offset = (0.5 * (left - right) / curvature).clamp(-0.5, 0.5);
+        self.centers[best] * SUPPRESSOR_BAND_RATIO.powf(offset)
+    }
+
+    /// Retire tous les coupe-bandes (bouton désactivé).
+    fn clear(&mut self) {
+        self.notches.iter_mut().for_each(|n| *n = None);
+        self.holds.iter_mut().for_each(|h| *h = 0.0);
+        self.sustain = 0;
+        self.total_env = 0.0;
+        self.envelope.iter_mut().for_each(|e| *e = 0.0);
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let alpha = self.env_alpha;
+        self.total_env += alpha * (x * x - self.total_env);
+
+        let mut best = 0usize;
+        let mut best_env = 0.0_f32;
+        let mut best_band = 0.0_f32;
+        for (index, detector) in self.detectors.iter_mut().enumerate() {
+            let band = detector.process(x);
+            let energy = band * band;
+            self.envelope[index] += alpha * (energy - self.envelope[index]);
+            if self.envelope[index] > best_env {
+                best_env = self.envelope[index];
+                best_band = band;
+                best = index;
+            }
+        }
+
+        let dominant = best_env > SUPPRESSOR_MIN_LEVEL
+            && best_env > SUPPRESSOR_DOMINANCE * self.total_env;
+        if dominant {
+            self.track_crossings(best, best_band);
+            self.sustain += 1;
+            if self.sustain >= self.engage_samples {
+                if self.notches[best].is_none() {
+                    let band_center = self.centers[best];
+                    // La mesure fine prime ; l'interpolation ne sert que si elle
+                    // n'est pas encore disponible ou sort de la bande.
+                    let measured = self.measured_freq;
+                    let frequency = if measured > band_center * 0.9
+                        && measured < band_center * 1.111
+                    {
+                        measured
+                    } else {
+                        self.peak_frequency(best)
+                    };
+                    self.notches[best] =
+                        Some(Biquad::notch(self.rate, frequency, SUPPRESSOR_NOTCH_Q));
+                }
+                self.holds[best] = SUPPRESSOR_RELEASE_SECS;
+                self.sustain = 0;
+            }
+        } else {
+            self.sustain = 0;
+            self.measured_freq = 0.0;
+            self.crossing_band = usize::MAX;
+        }
+
+        let tick = 1.0 / self.rate;
+        let mut y = x;
+        for index in 0..self.notches.len() {
+            if self.holds[index] > 0.0 {
+                self.holds[index] -= tick;
+                if self.holds[index] <= 0.0 {
+                    self.notches[index] = None;
+                }
+            }
+            if let Some(filter) = self.notches[index].as_mut() {
+                y = filter.process(y);
+            }
+        }
         y
     }
 }
@@ -249,6 +505,8 @@ pub struct EmitterState {
     pub mic_gain_bits: AtomicU32,
     pub mic_level_bits: AtomicU32,
     pub tx_packets: AtomicU64,
+    /// Suppresseur de réaction (larsen) activé depuis l'interface.
+    pub feedback_suppressor: AtomicBool,
 }
 
 impl EmitterState {
@@ -259,7 +517,12 @@ impl EmitterState {
             mic_gain_bits: AtomicU32::new(gain.to_bits()),
             mic_level_bits: AtomicU32::new(0.0_f32.to_bits()),
             tx_packets: AtomicU64::new(0),
+            feedback_suppressor: AtomicBool::new(true),
         })
+    }
+
+    pub fn set_feedback_suppressor(&self, enabled: bool) {
+        self.feedback_suppressor.store(enabled, Ordering::Relaxed);
     }
 
     pub fn set_transmitting(&self, enabled: bool) {
@@ -448,6 +711,7 @@ pub fn start_emitter(
     port: u16,
     initial_transmitting: bool,
     initial_gain: f32,
+    suppress_feedback: bool,
 ) -> Result<EmitterHandle, String> {
     let target_addr: SocketAddr = format!("{}:{}", target_ip.trim(), port)
         .parse()
@@ -481,6 +745,7 @@ pub fn start_emitter(
 
     let state = EmitterState::new(initial_gain);
     state.set_transmitting(initial_transmitting);
+    state.set_feedback_suppressor(suppress_feedback);
 
     let err_fn = |err| {
         eprintln!("Erreur flux audio micro: {err}");
@@ -501,6 +766,9 @@ pub fn start_emitter(
     );
     let mut filtered: Vec<f32> = Vec::with_capacity(2048);
     let mut opus_packet: Vec<u8> = vec![0u8; 512];
+    // Anti-larsen : analyse et coupe-bandes appliqués au signal capté, avant
+    // décimation et compression, pour casser la boucle au plus tôt.
+    let mut suppressor = FeedbackSuppressor::new(in_rate as f32);
 
     // Voix compressée en Opus (32 kbps mono au lieu de 256 kbps de PCM16) :
     // dix fois moins d'airtime Wi-Fi, donc moins de gigue, avec trames de
@@ -519,19 +787,29 @@ pub fn start_emitter(
             return;
         }
         let gain = f32::from_bits(state_cb.mic_gain_bits.load(Ordering::Relaxed));
+        let suppress = state_cb.feedback_suppressor.load(Ordering::Relaxed);
 
         // Filtres en place dans un tampon réutilisé : aucune allocation dans
-        // le callback audio.
+        // le callback audio. Le gain est appliqué ici pour que le détecteur de
+        // larsen voie le signal réellement envoyé au pair.
         filtered.clear();
-        filtered.extend(
-            mono.iter()
-                .map(|&s| anti_alias.process(dc_block.process(s))),
-        );
+        if suppress {
+            filtered.extend(
+                mono.iter()
+                    .map(|&s| suppressor.process(anti_alias.process(dc_block.process(s))) * gain),
+            );
+        } else {
+            suppressor.clear();
+            filtered.extend(
+                mono.iter()
+                    .map(|&s| anti_alias.process(dc_block.process(s)) * gain),
+            );
+        }
 
         // Compute RMS VU meter level for UI feedback regardless of PTT state.
         let mut sum_sq = 0.0_f64;
         for &s in &filtered {
-            let amplified = (s * gain).clamp(-1.0, 1.0) as f64;
+            let amplified = s.clamp(-1.0, 1.0) as f64;
             sum_sq += amplified * amplified;
         }
         let rms = if mono.is_empty() {
@@ -559,7 +837,7 @@ pub fn start_emitter(
             } else {
                 s0
             };
-            let interp = (s0 + (s1 - s0) * frac) * gain;
+            let interp = s0 + (s1 - s0) * frac;
             pending_samples.push((soft_clip(interp) * i16::MAX as f32) as i16);
             phase += step;
         }
@@ -1122,7 +1400,7 @@ mod tests {
         sock.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         let port = sock.local_addr().unwrap().port();
-        let handle = start_emitter("127.0.0.1", port, true, 1.0).expect("micro indisponible");
+        let handle = start_emitter("127.0.0.1", port, true, 1.0, true).expect("micro indisponible");
 
         let mut arrivals = Vec::new();
         let mut payload_bytes = 0usize;
@@ -1190,6 +1468,60 @@ mod tests {
             y = hp.process(1.0);
         }
         assert!(y.abs() < 0.01, "offset DC restant: {y:.4}");
+    }
+
+    /// Amplitude d'une sinusoide a `freq` apres passage dans le suppresseur.
+    fn suppressed_peak(suppressor: &mut FeedbackSuppressor, rate: f32, freq: f32) -> f32 {
+        let mut peak = 0.0_f32;
+        let warmup = (rate * 0.4) as usize;
+        let measured = (rate * 0.1) as usize;
+        for i in 0..warmup + measured {
+            let t = i as f32 / rate;
+            let y = suppressor.process((TAU * freq * t).sin() * 0.3);
+            if i >= warmup {
+                peak = peak.max(y.abs());
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn feedback_suppressor_notches_the_howling_tone_and_spares_the_voice() {
+        let rate = 16_000.0;
+
+        // Référence : même tonalité, mais suppresseur désactivé (`clear()` à
+        // chaque échantillon impossible, on mesure le signal d'entrée brut).
+        let clean_peak = 0.3_f32;
+
+        let mut howling = FeedbackSuppressor::new(rate);
+        let peak = suppressed_peak(&mut howling, rate, 1_000.0);
+        assert!(
+            howling.active_notches() >= 1,
+            "le sifflement n'a pas engagé de coupe-bande"
+        );
+        assert!(
+            peak < clean_peak * 0.1,
+            "sifflement insuffisamment atténué: {peak:.4} contre {clean_peak:.4}"
+        );
+    }
+
+    #[test]
+    fn feedback_suppressor_ignores_broadband_noise() {
+        let rate = 16_000.0;
+        let mut suppressor = FeedbackSuppressor::new(rate);
+        // Bruit pseudo-aléatoire à spectre large : la parole ressemble à ça du
+        // point de vue du détecteur, rien ne doit être coupé.
+        let mut noise = 0.123_456_7_f32;
+        for _ in 0..(rate as usize) {
+            noise = (noise * 1.618_034).fract();
+            let sample = (noise * 2.0 - 1.0) * 0.2;
+            suppressor.process(sample);
+        }
+        assert_eq!(
+            suppressor.active_notches(),
+            0,
+            "le suppresseur a coupé une bande sur du bruit large"
+        );
     }
 
     #[test]

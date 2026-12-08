@@ -21,6 +21,7 @@ pub mod qobject {
         #[qproperty(bool, remote_alarm_sent)]
         #[qproperty(f32, alarm_volume)]
         #[qproperty(i32, receiver_prebuffer_ms)]
+        #[qproperty(bool, feedback_suppressor)]
         #[qproperty(f32, mic_gain)]
         #[qproperty(QString, status_text)]
         #[qproperty(i32, tx_packets)]
@@ -61,6 +62,9 @@ pub mod qobject {
 
         #[qinvokable]
         fn set_receiver_prebuffer(self: Pin<&mut WirelessMicController>, ms: i32);
+
+        #[qinvokable]
+        fn set_feedback_suppressor_enabled(self: Pin<&mut WirelessMicController>, enabled: bool);
 
         #[qinvokable]
         fn toggle_remote_alarm(self: Pin<&mut WirelessMicController>);
@@ -108,6 +112,8 @@ pub struct WirelessMicControllerRust {
     alarm_volume: f32,
     /// Réserve anti-gigue demandée au récepteur, en millisecondes.
     receiver_prebuffer_ms: i32,
+    /// Anti-larsen actif sur le micro (coupe les sifflements de réaction).
+    feedback_suppressor: bool,
     mic_gain: f32,
     status_text: QString,
     tx_packets: i32,
@@ -157,6 +163,7 @@ impl Default for WirelessMicControllerRust {
             remote_alarm_sent: false,
             alarm_volume: 0.75,
             receiver_prebuffer_ms: crate::audio::VOICE_PREBUFFER_MS as i32,
+            feedback_suppressor: true,
             mic_gain: 1.2,
             status_text: QString::from("Prêt — choisissez Émetteur, Récepteur, ou les deux."),
             tx_packets: 0,
@@ -202,8 +209,9 @@ impl qobject::WirelessMicController {
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
         let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
         let gain = *self.mic_gain();
+        let suppress_feedback = *self.feedback_suppressor();
 
-        match start_emitter(&target, port, transmitting, gain) {
+        match start_emitter(&target, port, transmitting, gain, suppress_feedback) {
             Ok(handle) => {
                 self.as_mut().rust_mut().emitter = Some(handle);
                 self.as_mut().set_emitter_running(true);
@@ -293,6 +301,13 @@ impl qobject::WirelessMicController {
         self.as_mut().set_alarm_volume(clamped);
         if let Some(receiver) = self.as_ref().rust().receiver.as_ref() {
             receiver.state.set_alarm_volume(clamped);
+        }
+    }
+
+    pub fn set_feedback_suppressor_enabled(mut self: Pin<&mut Self>, enabled: bool) {
+        self.as_mut().set_feedback_suppressor(enabled);
+        if let Some(emitter) = self.as_ref().rust().emitter.as_ref() {
+            emitter.state.set_feedback_suppressor(enabled);
         }
     }
 

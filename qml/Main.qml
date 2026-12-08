@@ -655,6 +655,13 @@ ApplicationWindow {
                     onToggled: ctrl.set_push_to_talk(checked)
                 }
 
+                VCheckBox {
+                    Layout.fillWidth: true
+                    checked: ctrl.feedback_suppressor
+                    text: "Anti-larsen (coupe les sifflements de réaction)"
+                    onToggled: ctrl.set_feedback_suppressor_enabled(checked)
+                }
+
                 // Bouton Push-to-Talk
                 Rectangle {
                     id: deskPtt
@@ -1074,6 +1081,13 @@ ApplicationWindow {
                                 text: ctrl.push_to_talk_mode ? "Push-to-Talk" : "Continu"
                                 onClicked: ctrl.set_push_to_talk(!ctrl.push_to_talk_mode)
                             }
+                        }
+
+                        VCheckBox {
+                            Layout.fillWidth: true
+                            checked: ctrl.feedback_suppressor
+                            text: "Anti-larsen"
+                            onToggled: ctrl.set_feedback_suppressor_enabled(checked)
                         }
 
                         // Grand bouton tactile central de micro Karaoké
