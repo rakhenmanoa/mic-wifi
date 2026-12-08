@@ -772,6 +772,31 @@ ApplicationWindow {
                     }
                 }
 
+                // Choix du microphone
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Label {
+                        text: "Micro"
+                        color: theme.textMuted
+                        font.pixelSize: 12
+                    }
+                    ComboBox {
+                        id: deskMicCombo
+                        Layout.fillWidth: true
+                        model: ctrl.microphone_list.length > 0 ? ctrl.microphone_list.split("\n") : ["(aucun)"]
+                        currentIndex: ctrl.microphone_index
+                        onActivated: ctrl.set_microphone(currentIndex)
+                    }
+                    VButton {
+                        implicitWidth: 70
+                        implicitHeight: 32
+                        fontSize: 11
+                        text: "Rafraîchir"
+                        onClicked: ctrl.refresh_microphones()
+                    }
+                }
+
                 Item { Layout.fillHeight: true }
 
                 // Bouton alarme distante
@@ -1088,6 +1113,24 @@ ApplicationWindow {
                             checked: ctrl.feedback_suppressor
                             text: "Anti-larsen"
                             onToggled: ctrl.set_feedback_suppressor_enabled(checked)
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            ComboBox {
+                                Layout.fillWidth: true
+                                model: ctrl.microphone_list.length > 0 ? ctrl.microphone_list.split("\n") : ["(aucun)"]
+                                currentIndex: ctrl.microphone_index
+                                onActivated: ctrl.set_microphone(currentIndex)
+                            }
+                            VButton {
+                                implicitWidth: 64
+                                implicitHeight: 32
+                                fontSize: 10
+                                text: "Rafraîchir"
+                                onClicked: ctrl.refresh_microphones()
+                            }
                         }
 
                         // Grand bouton tactile central de micro Karaoké

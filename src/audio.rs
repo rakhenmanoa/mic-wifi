@@ -705,6 +705,31 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// Liste les microphones disponibles (noms tels que vus par `cpal`).
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    match host.input_devices() {
+        Ok(devices) => devices.filter_map(|device| device.name().ok()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Choisit le microphone demandé, ou le défaut si absent ou non trouvé.
+fn select_input_device(requested: Option<&str>) -> Result<cpal::Device, String> {
+    let host = cpal::default_host();
+    if let Some(name) = requested.filter(|value| !value.is_empty()) {
+        if let Ok(devices) = host.input_devices() {
+            for device in devices {
+                if device.name().ok().as_deref() == Some(name) {
+                    return Ok(device);
+                }
+            }
+        }
+    }
+    host.default_input_device()
+        .ok_or_else(|| "Aucun microphone détecté sur le système".to_string())
+}
+
 /// Starts capturing microphone audio and streaming PCM16 frames over UDP.
 pub fn start_emitter(
     target_ip: &str,
@@ -712,6 +737,7 @@ pub fn start_emitter(
     initial_transmitting: bool,
     initial_gain: f32,
     suppress_feedback: bool,
+    device_name: Option<&str>,
 ) -> Result<EmitterHandle, String> {
     let target_addr: SocketAddr = format!("{}:{}", target_ip.trim(), port)
         .parse()
@@ -723,10 +749,7 @@ pub fn start_emitter(
         .set_nonblocking(true)
         .map_err(|e| format!("Impossible de configurer UDP non-bloquant: {e}"))?;
 
-    let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| "Aucun microphone détecté sur le système".to_string())?;
+    let device = select_input_device(device_name)?;
     let supported_config = device
         .default_input_config()
         .map_err(|e| format!("Configuration micro impossible: {e}"))?;
@@ -1400,7 +1423,7 @@ mod tests {
         sock.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         let port = sock.local_addr().unwrap().port();
-        let handle = start_emitter("127.0.0.1", port, true, 1.0, true).expect("micro indisponible");
+        let handle = start_emitter("127.0.0.1", port, true, 1.0, true, None).expect("micro indisponible");
 
         let mut arrivals = Vec::new();
         let mut payload_bytes = 0usize;

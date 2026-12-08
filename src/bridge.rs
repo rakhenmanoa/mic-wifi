@@ -22,6 +22,8 @@ pub mod qobject {
         #[qproperty(f32, alarm_volume)]
         #[qproperty(i32, receiver_prebuffer_ms)]
         #[qproperty(bool, feedback_suppressor)]
+        #[qproperty(QString, microphone_list)]
+        #[qproperty(i32, microphone_index)]
         #[qproperty(f32, mic_gain)]
         #[qproperty(QString, status_text)]
         #[qproperty(i32, tx_packets)]
@@ -67,6 +69,12 @@ pub mod qobject {
         fn set_feedback_suppressor_enabled(self: Pin<&mut WirelessMicController>, enabled: bool);
 
         #[qinvokable]
+        fn refresh_microphones(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn set_microphone(self: Pin<&mut WirelessMicController>, index: i32);
+
+        #[qinvokable]
         fn toggle_remote_alarm(self: Pin<&mut WirelessMicController>);
 
         #[qinvokable]
@@ -83,7 +91,8 @@ pub mod qobject {
 }
 
 use crate::audio::{
-    ping_target, send_control_packet, start_emitter, start_receiver, EmitterHandle, ReceiverHandle,
+    list_input_devices, ping_target, send_control_packet, start_emitter, start_receiver,
+    EmitterHandle, ReceiverHandle,
 };
 use crate::protocol::{detect_local_ip, Packet, DEFAULT_UDP_PORT};
 use cxx_qt::{CxxQtType, Threading};
@@ -114,6 +123,10 @@ pub struct WirelessMicControllerRust {
     receiver_prebuffer_ms: i32,
     /// Anti-larsen actif sur le micro (coupe les sifflements de réaction).
     feedback_suppressor: bool,
+    /// Liste des microphones disponibles, séparés par des retours à la ligne.
+    microphone_list: QString,
+    /// Index du microphone choisi dans `microphone_list`.
+    microphone_index: i32,
     mic_gain: f32,
     status_text: QString,
     tx_packets: i32,
@@ -164,6 +177,8 @@ impl Default for WirelessMicControllerRust {
             alarm_volume: 0.75,
             receiver_prebuffer_ms: crate::audio::VOICE_PREBUFFER_MS as i32,
             feedback_suppressor: true,
+            microphone_list: QString::from(&list_input_devices().join("\n")),
+            microphone_index: 0,
             mic_gain: 1.2,
             status_text: QString::from("Prêt — choisissez Émetteur, Récepteur, ou les deux."),
             tx_packets: 0,
@@ -210,8 +225,11 @@ impl qobject::WirelessMicController {
         let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
         let gain = *self.mic_gain();
         let suppress_feedback = *self.feedback_suppressor();
+        let device_name = list_input_devices()
+            .get(*self.microphone_index() as usize)
+            .cloned();
 
-        match start_emitter(&target, port, transmitting, gain, suppress_feedback) {
+        match start_emitter(&target, port, transmitting, gain, suppress_feedback, device_name.as_deref()) {
             Ok(handle) => {
                 self.as_mut().rust_mut().emitter = Some(handle);
                 self.as_mut().set_emitter_running(true);
@@ -308,6 +326,59 @@ impl qobject::WirelessMicController {
         self.as_mut().set_feedback_suppressor(enabled);
         if let Some(emitter) = self.as_ref().rust().emitter.as_ref() {
             emitter.state.set_feedback_suppressor(enabled);
+        }
+    }
+
+    pub fn refresh_microphones(mut self: Pin<&mut Self>) {
+        let devices = list_input_devices();
+        let joined = devices.join("\n");
+        self.as_mut().set_microphone_list(QString::from(&joined));
+        let count = devices.len() as i32;
+        if count > 0 {
+            let current = *self.microphone_index();
+            let clamped = current.clamp(0, count - 1);
+            self.as_mut().set_microphone_index(clamped);
+        } else {
+            self.as_mut().set_microphone_index(0);
+        }
+    }
+
+    pub fn set_microphone(mut self: Pin<&mut Self>, index: i32) {
+        let devices = list_input_devices();
+        if devices.is_empty() {
+            return;
+        }
+        let clamped = index.clamp(0, devices.len() as i32 - 1);
+        self.as_mut().set_microphone_index(clamped);
+
+        // Si l'émetteur tourne déjà, on le redémarre avec le nouveau micro.
+        if *self.emitter_running() {
+            if let Some(handle) = self.as_mut().rust_mut().emitter.take() {
+                handle.stop();
+            }
+            self.as_mut().set_emitter_running(false);
+            self.as_mut().set_mic_level(0.0);
+
+            let target = self.target_ip().to_string();
+            let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+            let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
+            let gain = *self.mic_gain();
+            let suppress_feedback = *self.feedback_suppressor();
+            let device_name = devices.get(clamped as usize).cloned();
+
+            match start_emitter(&target, port, transmitting, gain, suppress_feedback, device_name.as_deref()) {
+                Ok(handle) => {
+                    self.as_mut().rust_mut().emitter = Some(handle);
+                    self.as_mut().set_emitter_running(true);
+                    self.as_mut().set_status_text(QString::from(&format!(
+                        "Micro sans fil actif → {target}:{port}"
+                    )));
+                }
+                Err(err) => {
+                    self.as_mut().set_status_text(QString::from(&err));
+                    self.as_mut().maybe_stop_telemetry();
+                }
+            }
         }
     }
 
