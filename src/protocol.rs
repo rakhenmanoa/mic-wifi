@@ -4,7 +4,10 @@ pub const MAGIC: [u8; 4] = *b"WMIC";
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const AUDIO_SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_UDP_PORT: u16 = 45454;
-pub const MAX_AUDIO_SAMPLES_PER_PACKET: usize = 160; // 10 ms at 16 kHz
+/// 5 ms at 16 kHz. Shorter packets cut the packetisation delay in half (and
+/// the receiver's minimum prebuffer follows the same value), at the cost of
+/// sending twice as many small datagrams (~1.4 kB/s of headers).
+pub const MAX_AUDIO_SAMPLES_PER_PACKET: usize = 80; // 5 ms at 16 kHz
 
 const TYPE_AUDIO: u8 = 1;
 const TYPE_ALARM: u8 = 2;

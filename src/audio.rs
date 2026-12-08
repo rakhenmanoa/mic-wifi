@@ -14,21 +14,144 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
-/// PREBUFFER (10 ms) : réserve minimale avant de (re)prendre la lecture.
-///                     Si une sous-urne survient (gigue Wi-Fi), la cible monte
-///                     de 5 ms par incident jusqu'à 30 ms, puis redescend vers
-///                     la valeur minimale après 5 s de lecture stable.
-/// MAX (80 ms)       : au-delà, on supprime le plus ancien (rafale Wi-Fi) pour
-///                     rester en temps réel au lieu d'accumuler indéfiniment.
-pub const VOICE_PREBUFFER_SAMPLES: usize = 160;
+/// PREBUFFER (5 ms) : réserve minimale avant de (re)prendre la lecture. Elle
+///                    est alignée sur un paquet pour démarrer dès le premier
+///                    datagramme reçu. Si une sous-urne survient (gigue
+///                    Wi-Fi), la cible monte de 5 ms par incident jusqu'à
+///                    30 ms, puis redescend vers la valeur minimale après 5 s
+///                    de lecture stable.
+/// MAX (80 ms)      : au-delà, on supprime le plus ancien (rafale Wi-Fi) pour
+///                    rester en temps réel au lieu d'accumuler indéfiniment.
+pub const VOICE_PREBUFFER_SAMPLES: usize = 80;
 const VOICE_MAX_PREBUFFER_SAMPLES: usize = 480;
 const VOICE_PREBUFFER_STEP: usize = 80;
 pub const VOICE_MAX_BUFFER_SAMPLES: usize = 1280;
+
+/// Upper edge of the voice band kept when resampling (Hz). 7.2 kHz keeps the
+/// useful speech content of the 16 kHz stream while leaving room for the
+/// filter transition band below Nyquist.
+const VOICE_BAND_EDGE_HZ: f32 = 7_200.0;
 
 /// Preferred hardware buffer (~5 ms at 48 kHz). If the driver refuses it, a
 /// ~10 ms buffer is tried before falling back to the system default.
 const PREFERRED_BUFFER_FRAMES: u32 = 240;
 const FALLBACK_BUFFER_FRAMES: u32 = 480;
+
+/// Second-order RBJ biquad in transposed direct form II: one multiply-add
+/// chain per sample, no allocation, safe to keep inside an audio callback.
+#[derive(Clone, Copy, Default)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn low_pass(rate: f32, cutoff: f32, q: f32) -> Self {
+        let (cos_w0, alpha) = Self::design_terms(rate, cutoff, q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 - cos_w0) * 0.5 / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: (1.0 - cos_w0) * 0.5 / a0,
+            a1: -2.0 * cos_w0 / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn high_pass(rate: f32, cutoff: f32, q: f32) -> Self {
+        let (cos_w0, alpha) = Self::design_terms(rate, cutoff, q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 + cos_w0) * 0.5 / a0,
+            b1: -(1.0 + cos_w0) / a0,
+            b2: (1.0 + cos_w0) * 0.5 / a0,
+            a1: -2.0 * cos_w0 / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    /// Angular frequency and bandwidth terms shared by both filter shapes.
+    fn design_terms(rate: f32, cutoff: f32, q: f32) -> (f32, f32) {
+        let cutoff = cutoff.clamp(10.0, rate * 0.45);
+        let w0 = std::f32::consts::TAU * cutoff / rate;
+        (w0.cos(), w0.sin() / (2.0 * q))
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// Butterworth section Qs for a 4th- and a 6th-order response.
+const BUTTERWORTH_4TH_Q: [f32; 2] = [0.541_196, 1.306_563];
+const BUTTERWORTH_6TH_Q: [f32; 3] = [0.517_638, 0.707_107, 1.931_852];
+
+/// Cascaded biquads shaping the voice band. A single biquad only rolls off
+/// 12 dB/octave, which lets too much of the out-of-band content fold back into
+/// the 8 kHz-wide voice stream after decimation.
+#[derive(Clone, Copy)]
+struct BandFilter {
+    sections: [Biquad; 3],
+    active: usize,
+}
+
+impl BandFilter {
+    fn low_pass(rate: f32, cutoff: f32) -> Self {
+        Self::build(rate, cutoff, &BUTTERWORTH_6TH_Q, Biquad::low_pass)
+    }
+
+    fn high_pass(rate: f32, cutoff: f32) -> Self {
+        Self::build(rate, cutoff, &BUTTERWORTH_4TH_Q, Biquad::high_pass)
+    }
+
+    fn build(rate: f32, cutoff: f32, qs: &[f32], make: fn(f32, f32, f32) -> Biquad) -> Self {
+        let mut sections = [Biquad::default(); 3];
+        for (section, &q) in sections.iter_mut().zip(qs) {
+            *section = make(rate, cutoff, q);
+        }
+        Self {
+            sections,
+            active: qs.len(),
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let mut y = x;
+        for section in &mut self.sections[..self.active] {
+            y = section.process(y);
+        }
+        y
+    }
+}
+
+/// Soft-knee limiter: transparent below 0.8, saturating smoothly above, so
+/// gain boosts distort far less than a hard clamp.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        // Dépasse rarement 1 : la courbe sature sans jamais l'atteindre.
+        let over = (ax - KNEE) / (1.0 - KNEE);
+        x.signum() * (KNEE + (1.0 - KNEE) * (over / (1.0 + over)))
+    }
+}
 
 /// Builds an audio stream with the shortest hardware buffer the driver accepts.
 fn build_stream_with_fallback<F>(
@@ -279,6 +402,15 @@ pub fn start_emitter(
     let mut phase: f64 = 0.0;
     let mut pending_samples: Vec<i16> = Vec::with_capacity(MAX_AUDIO_SAMPLES_PER_PACKET * 2);
     let mut udp_buf: Vec<u8> = Vec::with_capacity(1024);
+    // Nettoyage du signal capté : coupe-bas pour retirer le rumble sous la
+    // voix, puis anti-repliement avant la décimation vers 16 kHz (sans lui,
+    // tout ce qui dépasse 8 kHz se replie dans la bande utile).
+    let mut dc_block = BandFilter::high_pass(in_rate as f32, 90.0);
+    let mut anti_alias = BandFilter::low_pass(
+        in_rate as f32,
+        (in_rate as f32 * 0.45).min(VOICE_BAND_EDGE_HZ),
+    );
+    let mut filtered: Vec<f32> = Vec::with_capacity(2048);
 
     let process_mono = move |mono: &[f32]| {
         if !state_cb.running.load(Ordering::Relaxed) {
@@ -286,9 +418,17 @@ pub fn start_emitter(
         }
         let gain = f32::from_bits(state_cb.mic_gain_bits.load(Ordering::Relaxed));
 
+        // Filtres en place dans un tampon réutilisé : aucune allocation dans
+        // le callback audio.
+        filtered.clear();
+        filtered.extend(
+            mono.iter()
+                .map(|&s| anti_alias.process(dc_block.process(s))),
+        );
+
         // Compute RMS VU meter level for UI feedback regardless of PTT state.
         let mut sum_sq = 0.0_f64;
-        for &s in mono {
+        for &s in &filtered {
             let amplified = (s * gain).clamp(-1.0, 1.0) as f64;
             sum_sq += amplified * amplified;
         }
@@ -308,27 +448,37 @@ pub fn start_emitter(
 
         // Resample from device rate to 16 kHz mono and convert to i16.
         let step = in_rate as f64 / AUDIO_SAMPLE_RATE as f64;
-        while (phase as usize) < mono.len() {
+        while (phase as usize) < filtered.len() {
             let idx = phase as usize;
             let frac = (phase - idx as f64) as f32;
-            let s0 = mono[idx];
-            let s1 = if idx + 1 < mono.len() { mono[idx + 1] } else { s0 };
+            let s0 = filtered[idx];
+            let s1 = if idx + 1 < filtered.len() {
+                filtered[idx + 1]
+            } else {
+                s0
+            };
             let interp = (s0 + (s1 - s0) * frac) * gain;
-            let sample_i16 = (interp.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            pending_samples.push(sample_i16);
+            pending_samples.push((soft_clip(interp) * i16::MAX as f32) as i16);
             phase += step;
         }
-        phase -= mono.len() as f64;
+        phase -= filtered.len() as f64;
         if phase < 0.0 {
             phase = 0.0;
         }
 
+        // Encodage direct depuis le tampon : pas d'allocation par paquet dans
+        // le callback temps réel.
         while pending_samples.len() >= MAX_AUDIO_SAMPLES_PER_PACKET {
-            let chunk: Vec<i16> = pending_samples.drain(..MAX_AUDIO_SAMPLES_PER_PACKET).collect();
-            encode_audio_into(seq, AUDIO_SAMPLE_RATE, &chunk, &mut udp_buf);
+            encode_audio_into(
+                seq,
+                AUDIO_SAMPLE_RATE,
+                &pending_samples[..MAX_AUDIO_SAMPLES_PER_PACKET],
+                &mut udp_buf,
+            );
             if socket.send_to(&udp_buf, target_addr).is_ok() {
                 state_cb.tx_packets.fetch_add(1, Ordering::Relaxed);
             }
+            pending_samples.drain(..MAX_AUDIO_SAMPLES_PER_PACKET);
             seq = seq.wrapping_add(1);
         }
     };
@@ -448,6 +598,10 @@ where
     let mut next_sample: f32 = 0.0;
     let mut siren_phase: f32 = 0.0;
     let mut siren_lfo_phase: f32 = 0.0;
+    // Rampe anti-clic (montée/descente douce quand la voix démarre ou se tait)
+    // et filtre de sortie anti-image de l'interpolation.
+    let mut voice_gain: f32 = 0.0;
+    let mut out_filter: Option<(u32, BandFilter)> = None;
     // Pré-tampon adaptatif : démarre au minimum puis s'élargit si la gigue
     // Wi-Fi provoque des sous-urnes, et redescend quand le réseau est stable.
     let mut prebuffer_target = VOICE_PREBUFFER_SAMPLES;
@@ -469,6 +623,18 @@ where
             .clamp(8_000, 96_000);
         let step = in_rate as f64 / out_rate as f64;
         let mut sum_sq = 0.0_f64;
+        // Une sous-urne ne produit plus un saut brutal : la voix s'éteint en
+        // 4 ms et remonte de même quand les paquets reviennent.
+        let ramp = 1.0 / (0.004 * out_rate as f32);
+        // L'interpolation linéaire laisse passer des images au-delà de la
+        // bande utile : on les coupe sans toucher au contenu parlé.
+        let band_edge = 0.45 * in_rate.min(out_rate) as f32;
+        if out_filter
+            .as_ref()
+            .is_none_or(|(rate, _)| *rate != in_rate)
+        {
+            out_filter = Some((in_rate, BandFilter::low_pass(out_rate as f32, band_edge)));
+        }
 
         // Après une rafale Wi-Fi, on supprime le plus ancien pour rester en
         // temps réel (la sirène, elle, n'est jamais supprimée).
@@ -512,7 +678,9 @@ where
                 };
             }
             let frac = resample_acc as f32;
-            let voice = current_sample + (next_sample - current_sample) * frac;
+            let target = if voice_ready { 1.0 } else { 0.0 };
+            voice_gain += (target - voice_gain).clamp(-ramp, ramp);
+            let voice = (current_sample + (next_sample - current_sample) * frac) * voice_gain;
 
             let siren = if alarm_on {
                 // Two-tone / swept emergency siren between 680 Hz and 1180 Hz at 2.4 Hz.
@@ -524,7 +692,11 @@ where
                 0.0
             };
 
-            let mixed = (voice + siren).clamp(-1.0, 1.0);
+            let clean_voice = match out_filter.as_mut() {
+                Some((_, filter)) => filter.process(voice),
+                None => voice,
+            };
+            let mixed = soft_clip(clean_voice + siren);
             sum_sq += (mixed as f64) * (mixed as f64);
             out_mono.push(mixed);
         }
@@ -760,6 +932,94 @@ mod tests {
             gaps.iter().cloned().fold(0.0, f64::max)
         );
         assert!(!arrivals.is_empty(), "aucun paquet audio reçu");
+    }
+
+    fn tone_peak(filter: &mut BandFilter, rate: f32, hz: f32) -> f32 {
+        let mut peak = 0.0_f32;
+        let settle = (rate * 0.05) as usize;
+        for i in 0..(rate * 0.2) as usize {
+            let t = i as f32 / rate;
+            let y = filter.process((std::f32::consts::TAU * hz * t).sin());
+            if i > settle {
+                peak = peak.max(y.abs());
+            }
+        }
+        peak
+    }
+
+    #[test]
+    fn anti_alias_filter_rejects_content_above_the_voice_band() {
+        // 12 kHz capturé à 48 kHz : au-delà de la bande 0-8 kHz de la voix.
+        let mut lp = BandFilter::low_pass(48_000.0, VOICE_BAND_EDGE_HZ);
+        let peak = tone_peak(&mut lp, 48_000.0, 12_000.0);
+        assert!(peak < 0.1, "12 kHz insuffisamment atténué: {peak:.3}");
+    }
+
+    #[test]
+    fn anti_alias_filter_keeps_the_speech_band_intact() {
+        let mut lp = BandFilter::low_pass(48_000.0, VOICE_BAND_EDGE_HZ);
+        for hz in [300.0, 1_000.0, 3_000.0] {
+            let peak = tone_peak(&mut lp, 48_000.0, hz);
+            assert!(peak > 0.95, "{hz} Hz trop atténué: {peak:.3}");
+        }
+    }
+
+    #[test]
+    fn dc_block_removes_a_constant_offset() {
+        let mut hp = BandFilter::high_pass(48_000.0, 90.0);
+        let mut y = 1.0;
+        for _ in 0..48_000 {
+            y = hp.process(1.0);
+        }
+        assert!(y.abs() < 0.01, "offset DC restant: {y:.4}");
+    }
+
+    #[test]
+    fn soft_clip_stays_transparent_below_the_knee_and_bounded_above() {
+        for input in [0.2_f32, 0.5, 0.8] {
+            assert!((soft_clip(input) - input).abs() < 1e-6);
+        }
+        for input in [0.9_f32, 1.5, 4.0, -2.0] {
+            let y = soft_clip(input);
+            assert!(y.abs() < 1.0, "sortie hors échelle: {y}");
+            assert_eq!(y.signum(), input.signum());
+        }
+    }
+
+    #[test]
+    #[ignore = "mesure manuelle : nécessite une sortie audio"]
+    fn receiver_decodes_and_plays_a_streamed_tone() {
+        let port = 45_620;
+        let handle = start_receiver(port, 0.0, |_| {}).expect("sortie audio indisponible");
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        let mut buf = Vec::new();
+        let mut seq = 0u32;
+        let mut peak = 0.0_f32;
+        for _ in 0..200 {
+            let samples: Vec<i16> = (0..MAX_AUDIO_SAMPLES_PER_PACKET)
+                .map(|i| {
+                    let n = seq as usize * MAX_AUDIO_SAMPLES_PER_PACKET + i;
+                    let t = n as f32 / AUDIO_SAMPLE_RATE as f32;
+                    ((std::f32::consts::TAU * 1_000.0 * t).sin() * 0.5 * i16::MAX as f32) as i16
+                })
+                .collect();
+            encode_audio_into(seq, AUDIO_SAMPLE_RATE, &samples, &mut buf);
+            sender.send_to(&buf, ("127.0.0.1", port)).unwrap();
+            seq += 1;
+            peak = peak.max(handle.state.rx_level());
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Laisse le tampon de lecture se vider pour capter la fin du flux.
+        for _ in 0..100 {
+            peak = peak.max(handle.state.rx_level());
+            thread::sleep(Duration::from_millis(5));
+        }
+        let packets = handle.state.rx_packets();
+        handle.stop();
+
+        assert_eq!(packets, 200, "paquets audio non tous décodés: {packets}");
+        assert!(peak > 0.02, "le flux reçu n'a produit aucun niveau audible: {peak:.3}");
     }
 
     #[test]
