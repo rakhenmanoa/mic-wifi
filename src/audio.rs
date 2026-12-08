@@ -46,6 +46,12 @@ const VOICE_DRAIN_COARSE_SAMPLES: usize = 240;
 /// de revenir à la cible.
 const VOICE_DRAIN_RATIO: f64 = 0.02;
 
+/// Mode du codec. `LowDelay` (CELT seul, sans le délai de compensation de
+/// SILK) retire 4 ms de délai algorithmique par rapport à `Voip` : mesuré à
+/// 2,5 ms contre 6,5 ms, soit l'équivalent d'un tampon réseau entier. Les trames
+/// de 5 ms imposaient déjà CELT ; on ne perd donc rien en qualité de parole.
+const OPUS_APPLICATION: Application = Application::LowDelay;
+
 /// Opus frame size: one packet per 5 ms of voice, so compression does not add
 /// packetisation delay on top of the 5 ms transport interval.
 const OPUS_FRAME_SAMPLES: usize = MAX_AUDIO_SAMPLES_PER_PACKET;
@@ -195,14 +201,15 @@ const SUPPRESSOR_DETECTOR_Q: f32 = 8.0;
 /// dérive légèrement en fréquence, un notch trop fin le manquerait.
 const SUPPRESSOR_NOTCH_Q: f32 = 15.0;
 /// Fenêtre de mesure de la fréquence du sifflement (passages par zéro).
-const SUPPRESSOR_MEASURE_SECS: f32 = 0.06;
+const SUPPRESSOR_MEASURE_SECS: f32 = 0.04;
 /// Réduction maximale du gain micro pendant un larsen.
 const SUPPRESSOR_DUCK_MIN: f32 = 0.35;
-/// Temps de retour du gain après la fin du larsen (s).
-const SUPPRESSOR_DUCK_RECOVER_SECS: f32 = 3.0;
+/// Temps de retour du gain après la fin du larsen (s). Le coupe-bande, lui,
+/// reste en place : le gain n'a pas besoin de rester réduit pour autant.
+const SUPPRESSOR_DUCK_RECOVER_SECS: f32 = 1.2;
 /// Durée de sifflement continu avant d'engager un coupe-bande : un peu plus que
 /// la fenêtre de mesure pour que la fréquence soit connue avant d'agir.
-const SUPPRESSOR_ENGAGE_SECS: f32 = 0.08;
+const SUPPRESSOR_ENGAGE_SECS: f32 = 0.05;
 /// Maintien d'un coupe-bande après la dernière détection : assez long pour ne
 /// pas libérer la raie et la laisser siffler à nouveau toutes les secondes.
 const SUPPRESSOR_RELEASE_SECS: f32 = 15.0;
@@ -212,6 +219,12 @@ const SUPPRESSOR_ENV_SECS: f32 = 0.02;
 /// concentre presque tout, la parole et le bruit en répartissent beaucoup moins.
 /// Abaissé à 0.4 pour les gros HP dont le larsen se mélange au signal utile.
 const SUPPRESSOR_DOMINANCE: f32 = 0.4;
+/// Une voix ou un instrument tenu a des harmoniques ; un larsen n'en a presque
+/// pas. Si la bande à l'octave supérieure porte plus de cette part de l'énergie
+/// de la raie, c'est une note, pas un sifflement : on n'y touche pas. Sans ce
+/// garde-fou, une note chantée tenue (fondamentale ≈ 70 % de l'énergie)
+/// déclenchait un coupe-bande et la voix perdait 14 dB.
+const SUPPRESSOR_HARMONIC_LIMIT: f32 = 0.05;
 /// Niveau minimal (-55 dBFS) pour ne pas déclencher sur le souffle.
 const SUPPRESSOR_MIN_LEVEL: f32 = 3.0e-6;
 
@@ -346,7 +359,19 @@ impl FeedbackSuppressor {
             }
         }
 
+        // Énergie à l'octave supérieure (6 bandes de 1/6 d'octave plus haut) :
+        // forte pour une note chantée, quasi nulle pour un sifflement.
+        let octave_up = if best + 7 < self.envelope.len() {
+            self.envelope[best + 5..=best + 7]
+                .iter()
+                .cloned()
+                .fold(0.0_f32, f32::max)
+        } else {
+            0.0
+        };
+        let tonal = octave_up < SUPPRESSOR_HARMONIC_LIMIT * best_env;
         let dominant = best_env > SUPPRESSOR_MIN_LEVEL
+            && tonal
             && best_env > SUPPRESSOR_DOMINANCE * self.total_env;
         if dominant {
             self.track_crossings(best, best_band);
@@ -382,10 +407,6 @@ impl FeedbackSuppressor {
         let recover = 1.0 - SUPPRESSOR_DUCK_MIN;
         self.duck += (1.0 - self.duck) * (tick / SUPPRESSOR_DUCK_RECOVER_SECS) * recover;
         self.duck = self.duck.clamp(SUPPRESSOR_DUCK_MIN, 1.0);
-        // Si un coupe-bande est encore actif, on garde la réduction.
-        if self.notches.iter().any(|n| n.is_some()) {
-            self.duck = self.duck.min(0.6);
-        }
         let mut y = x;
         for index in 0..self.notches.len() {
             if self.holds[index] > 0.0 {
@@ -693,6 +714,30 @@ impl ReceiverHandle {
     }
 }
 
+/// Marque les datagrammes comme « voix » (DSCP EF) : sur un Wi-Fi WMM ou un
+/// routeur qui honore la QoS, ils passent devant le trafic ordinaire au lieu de
+/// patienter dans la même file que les téléchargements. Meilleur effort : un
+/// refus du système est sans conséquence.
+#[cfg(unix)]
+fn mark_low_latency(socket: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+    let tos: libc::c_int = 0xB8;
+    // SAFETY: descripteur valide pour la durée de l'appel, pointeur et taille
+    // correspondent à un `c_int`.
+    unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            (&tos as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn mark_low_latency(_socket: &UdpSocket) {}
+
 /// Sends a one-shot control packet (Alarm or Ping) to `target_ip:port`.
 pub fn send_control_packet(target_ip: &str, port: u16, packet: &Packet) -> Result<(), String> {
     let addr: SocketAddr = format!("{}:{}", target_ip.trim(), port)
@@ -700,6 +745,7 @@ pub fn send_control_packet(target_ip: &str, port: u16, packet: &Packet) -> Resul
         .map_err(|e| format!("Adresse cible invalide: {e}"))?;
     let socket =
         UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("Erreur socket UDP: {e}"))?;
+    mark_low_latency(&socket);
     let bytes = encode_packet(packet);
     socket
         .send_to(&bytes, addr)
@@ -806,6 +852,7 @@ pub fn start_emitter(
     socket
         .set_nonblocking(true)
         .map_err(|e| format!("Impossible de configurer UDP non-bloquant: {e}"))?;
+    mark_low_latency(&socket);
 
     let device = select_input_device(device_name)?;
     let supported_config = device
@@ -855,7 +902,7 @@ pub fn start_emitter(
     // dix fois moins d'airtime Wi-Fi, donc moins de gigue, avec trames de
     // 5 ms pour ne rien ajouter à la latence de paquétisation. La FEC et
     // l'estimation de pertes rendent les coupures isolées quasi inaudibles.
-    let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, Application::Voip)
+    let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, OPUS_APPLICATION)
         .map_err(|e| format!("Initialisation du codec Opus impossible: {e}"))?;
     encoder
         .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
@@ -1423,7 +1470,7 @@ mod tests {
     use crate::protocol::encode_audio_into;
 
     fn opus_tone_roundtrip() -> (usize, f32) {
-        let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, Application::Voip)
+        let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, OPUS_APPLICATION)
             .expect("encodeur Opus");
         encoder
             .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
@@ -1855,6 +1902,246 @@ mod tests {
         let port = silent.local_addr().unwrap().port();
         let err = ping_target("127.0.0.1", port, Duration::from_millis(100)).unwrap_err();
         assert!(err.contains("Aucune réponse"), "message inattendu: {err}");
+    }
+
+    // ------------------------------------------------------------------
+    // Mesures : latence algorithmique du codec, boucle de réaction simulée
+    // ------------------------------------------------------------------
+
+    /// Bruit blanc déterministe dans [-1, 1].
+    fn white_noise(state: &mut u32) -> f32 {
+        *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (*state >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    }
+
+    /// Délai (en échantillons à 16 kHz) entre l'entrée et la sortie d'un
+    /// aller-retour Opus, mesuré par intercorrélation sur du bruit.
+    fn opus_delay_samples(application: Application) -> (usize, u32) {
+        let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, application)
+            .expect("encodeur Opus");
+        encoder
+            .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
+            .expect("débit Opus");
+        let lookahead = encoder.lookahead().unwrap_or(0);
+        let mut decoder =
+            Decoder::new(OpusRate::Hz16000, OpusChannels::Mono).expect("décodeur Opus");
+
+        let mut seed = 7u32;
+        let mut input: Vec<f32> = Vec::new();
+        let mut output: Vec<f32> = Vec::new();
+        let mut packet = vec![0u8; 512];
+        let mut decoded = vec![0i16; 5_760];
+        for _ in 0..200 {
+            let frame: Vec<i16> = (0..OPUS_FRAME_SAMPLES)
+                .map(|_| (white_noise(&mut seed) * 0.4 * i16::MAX as f32) as i16)
+                .collect();
+            input.extend(frame.iter().map(|&s| s as f32));
+            let len = encoder.encode(&frame, &mut packet).expect("encodage");
+            let n = decoder
+                .decode(Some(&packet[..len]), &mut decoded[..], false)
+                .expect("décodage");
+            output.extend(decoded[..n].iter().map(|&s| s as f32));
+        }
+
+        let window = 8_000;
+        let start = 2_000;
+        let mut best = (0usize, f32::MIN);
+        for lag in 0..400 {
+            let mut acc = 0.0_f32;
+            for i in start..start + window {
+                acc += input[i] * output[i + lag];
+            }
+            if acc > best.1 {
+                best = (lag, acc);
+            }
+        }
+        (best.0, lookahead)
+    }
+
+    #[test]
+    fn low_delay_codec_saves_at_least_3_ms_over_voip() {
+        let (voip, _) = opus_delay_samples(Application::Voip);
+        let (low, _) = opus_delay_samples(Application::LowDelay);
+        println!(
+            "délai Opus : Voip {:.2} ms, LowDelay {:.2} ms",
+            voip as f32 / 16.0,
+            low as f32 / 16.0
+        );
+        assert!(
+            low + 48 <= voip,
+            "gain attendu d'au moins 3 ms: Voip {voip} éch., LowDelay {low} éch."
+        );
+        // Le codec réellement utilisé par l'émetteur est le plus rapide.
+        let (used, _) = opus_delay_samples(OPUS_APPLICATION);
+        assert_eq!(used, low);
+    }
+
+    /// Résultat d'une simulation de boucle micro → haut-parleur → micro.
+    #[derive(Debug)]
+    struct LoopReport {
+        /// Instant (ms) à partir duquel le niveau de sortie reste sous 0,03.
+        silenced_after_ms: Option<f32>,
+        /// Niveau RMS maximal atteint (le sifflement non maîtrisé sature à ~0,7).
+        peak_rms: f32,
+        /// Nombre de coupe-bandes engagés en fin de simulation.
+        notches: usize,
+        /// Réduction de gain moyenne appliquée (1,0 = aucune).
+        mean_duck: f32,
+        /// RMS de la voix en sortie sur la dernière seconde (voix seule).
+        tail_rms: f32,
+        /// Niveau RMS de sortie par fenêtre de 100 ms.
+        windows: Vec<f32>,
+        /// Durée (ms) pendant laquelle la sortie a dépassé 0,03 RMS (audible).
+        loud_ms: f32,
+    }
+
+    /// Boucle fermée à 48 kHz, blocs de 5 ms : la sortie du suppresseur passe
+    /// par un « haut-parleur + pièce » (retard 20 ms, résonance à 1,8 kHz de
+    /// gain de boucle 1,6, fuite large de 0,15) et revient dans le micro.
+    /// `voice_hz` ajoute une voix chantée tenue (fondamentale + 4 harmoniques).
+    fn simulate_loop(
+        use_suppressor: bool,
+        voice_hz: Option<f32>,
+        seconds: f32,
+        loop_gain: f32,
+        kick: bool,
+    ) -> LoopReport {
+        let rate = 48_000.0_f32;
+        let block = 240usize;
+        let delay = 960usize;
+        let mut dc = BandFilter::high_pass(rate, 90.0);
+        let mut aa = BandFilter::low_pass(rate, VOICE_BAND_EDGE_HZ);
+        let mut suppressor = FeedbackSuppressor::new(rate);
+        // Résonance de la pièce : passe-bande à gain unité au centre.
+        let mut room = Biquad::band_pass(rate, 1_800.0, 40.0);
+        let gain = 1.2_f32;
+
+        let mut line = vec![0.0_f32; delay];
+        let mut pos = 0usize;
+        let mut seed = 99u32;
+        let total_blocks = (seconds * rate) as usize / block;
+        let mut rms_hist: Vec<f32> = Vec::new();
+        let mut duck_sum = 0.0_f32;
+        let mut duck_n = 0usize;
+        let mut n = 0usize;
+
+        for _ in 0..total_blocks {
+            let duck = suppressor.duck();
+            let mut sum_sq = 0.0_f64;
+            for _ in 0..block {
+                let t = n as f32 / rate;
+                let mut mic = white_noise(&mut seed) * 0.002;
+                // Coup sec / début de parole à 0,3 s qui amorce le larsen.
+                if kick && (0.3..0.4).contains(&t) {
+                    mic += white_noise(&mut seed) * 0.1;
+                }
+                if let Some(f0) = voice_hz {
+                    for h in 1..=4 {
+                        mic += (TAU * f0 * h as f32 * t).sin() * 0.12 / h as f32;
+                    }
+                }
+                let echo = line[pos];
+                mic += echo;
+                let cleaned = aa.process(dc.process(mic));
+                let processed = if use_suppressor {
+                    suppressor.process(cleaned) * gain * duck
+                } else {
+                    cleaned * gain
+                };
+                let speaker = soft_clip(processed);
+                sum_sq += (speaker as f64) * (speaker as f64);
+                // Haut-parleur + pièce : résonance fortement amplifiée + fuite.
+                line[pos] = room.process(speaker) * loop_gain + speaker * 0.15;
+                pos = (pos + 1) % delay;
+                n += 1;
+            }
+            rms_hist.push((sum_sq / block as f64).sqrt() as f32);
+            duck_sum += duck;
+            duck_n += 1;
+        }
+
+        let per_100ms = 20usize; // 20 blocs de 5 ms
+        let windows: Vec<f32> = rms_hist
+            .chunks(per_100ms)
+            .map(|c| c.iter().sum::<f32>() / c.len() as f32)
+            .collect();
+        let peak_rms = windows.iter().cloned().fold(0.0, f32::max);
+        let mut silenced = None;
+        if voice_hz.is_none() {
+            for (i, _) in windows.iter().enumerate() {
+                if windows[i..].iter().all(|&w| w < 0.03) && peak_rms > 0.03 {
+                    silenced = Some(i as f32 * 100.0);
+                    break;
+                }
+            }
+        }
+        let loud_ms = rms_hist.iter().filter(|&&r| r > 0.03).count() as f32 * 5.0;
+        let tail = &rms_hist[rms_hist.len().saturating_sub(200)..];
+        LoopReport {
+            silenced_after_ms: silenced,
+            peak_rms,
+            notches: suppressor.active_notches(),
+            mean_duck: duck_sum / duck_n as f32,
+            tail_rms: tail.iter().sum::<f32>() / tail.len() as f32,
+            windows,
+            loud_ms,
+        }
+    }
+
+    #[test]
+    fn feedback_loop_is_silenced_quickly_without_lasting_gain_loss() {
+        for gain in [1.6_f32, 3.0] {
+            let off = simulate_loop(false, None, 6.0, gain, true);
+            let on = simulate_loop(true, None, 6.0, gain, true);
+            println!(
+                "gain de boucle {gain}: sans = pic {:.3}, audible {} ms | avec = pic {:.3}, audible {} ms, coupe-bandes {}, gain moyen {:.2}",
+                off.peak_rms, off.loud_ms, on.peak_rms, on.loud_ms, on.notches, on.mean_duck
+            );
+            assert!(off.peak_rms > 0.5, "la simulation doit larsener sans suppresseur");
+            assert!(on.peak_rms < 0.1, "pic de larsen trop fort: {:.3}", on.peak_rms);
+            assert!(on.loud_ms <= 60.0, "larsen audible {} ms", on.loud_ms);
+            assert!(on.tail_rms < 0.005, "larsen résiduel: {:.4}", on.tail_rms);
+            // Le gain revient après la détection (le coupe-bande suffit) : avant,
+            // il restait réduit à ~0,6 pendant 15 s.
+            assert!(on.mean_duck > 0.65, "gain micro trop réduit: {:.2}", on.mean_duck);
+        }
+    }
+
+    #[test]
+    fn a_held_sung_note_is_left_alone() {
+        for f0 in [220.0_f32, 330.0, 440.0] {
+            // Sans haut-parleur (gain de boucle nul) : tout coupe-bande serait
+            // un faux positif sur la voix.
+            let sung = simulate_loop(true, Some(f0), 4.0, 0.0, false);
+            println!(
+                "voix tenue {f0} Hz: coupe-bandes {}, gain moyen {:.2}, voix en sortie {:.4}",
+                sung.notches, sung.mean_duck, sung.tail_rms
+            );
+            assert_eq!(sung.notches, 0, "{f0} Hz : note tenue prise pour un larsen");
+            assert!(sung.mean_duck > 0.99, "{f0} Hz : gain réduit à {:.2}", sung.mean_duck);
+            assert!(sung.tail_rms > 0.09, "{f0} Hz : voix atténuée à {:.4}", sung.tail_rms);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_datagrams_are_marked_for_low_latency() {
+        use std::os::fd::AsRawFd;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        mark_low_latency(&socket);
+        let mut tos: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                (&mut tos as *mut libc::c_int).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(tos & 0xFC, 0xB8, "DSCP EF attendu, obtenu {tos:#x}");
     }
 
     #[test]
