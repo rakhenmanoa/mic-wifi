@@ -1,4 +1,6 @@
-use std::net::UdpSocket;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 
 pub const MAGIC: [u8; 4] = *b"WMIC";
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -14,6 +16,8 @@ const TYPE_ALARM: u8 = 2;
 const TYPE_PING: u8 = 3;
 const TYPE_PONG: u8 = 4;
 const TYPE_OPUS: u8 = 5;
+const TYPE_AUTH_ALARM: u8 = 6;
+const AUTH_TAG_BYTES: usize = 32;
 
 /// Payload size of one 5 ms Opus frame at 16 kHz (80 samples) in the worst
 /// case we accept: ~32 kbps CBR plus room for the encoder's transient bursts.
@@ -35,6 +39,11 @@ pub enum Packet {
     },
     Alarm {
         active: bool,
+    },
+    AuthenticatedAlarm {
+        active: bool,
+        command_id: u64,
+        tag: [u8; AUTH_TAG_BYTES],
     },
     Ping {
         timestamp_ms: u64,
@@ -90,6 +99,18 @@ pub fn encode_packet(packet: &Packet) -> Vec<u8> {
             buf.push(PROTOCOL_VERSION);
             buf.push(TYPE_ALARM);
             buf.push(u8::from(*active));
+        }
+        Packet::AuthenticatedAlarm {
+            active,
+            command_id,
+            tag,
+        } => {
+            buf.extend_from_slice(&MAGIC);
+            buf.push(PROTOCOL_VERSION);
+            buf.push(TYPE_AUTH_ALARM);
+            buf.extend_from_slice(&command_id.to_le_bytes());
+            buf.push(u8::from(*active));
+            buf.extend_from_slice(tag);
         }
         Packet::Ping { timestamp_ms } => {
             buf.extend_from_slice(&MAGIC);
@@ -158,6 +179,19 @@ pub fn decode_packet(data: &[u8]) -> Option<Packet> {
                 active: data[6] != 0,
             })
         }
+        TYPE_AUTH_ALARM => {
+            if data.len() != 15 + AUTH_TAG_BYTES {
+                return None;
+            }
+            let command_id = u64::from_le_bytes(data[6..14].try_into().ok()?);
+            let mut tag = [0u8; AUTH_TAG_BYTES];
+            tag.copy_from_slice(&data[15..]);
+            Some(Packet::AuthenticatedAlarm {
+                active: data[14] != 0,
+                command_id,
+                tag,
+            })
+        }
         TYPE_PING => {
             if data.len() < 14 {
                 return None;
@@ -173,6 +207,72 @@ pub fn decode_packet(data: &[u8]) -> Option<Packet> {
             Some(Packet::Pong { timestamp_ms })
         }
         _ => None,
+    }
+}
+
+/// Encodes an alarm command with an HMAC-SHA256 tag. `command_id` must increase
+/// for each new command; retransmissions should reuse the same id and packet.
+pub fn encode_authenticated_alarm(
+    active: bool,
+    command_id: u64,
+    key: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(15 + AUTH_TAG_BYTES);
+    bytes.extend_from_slice(&MAGIC);
+    bytes.push(PROTOCOL_VERSION);
+    bytes.push(TYPE_AUTH_ALARM);
+    bytes.extend_from_slice(&command_id.to_le_bytes());
+    bytes.push(u8::from(active));
+
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(key).map_err(|_| "Clé d'alarme invalide.".to_string())?;
+    mac.update(&bytes);
+    bytes.extend_from_slice(&mac.finalize().into_bytes());
+    Ok(bytes)
+}
+
+pub fn verify_authenticated_alarm(
+    active: bool,
+    command_id: u64,
+    tag: &[u8; AUTH_TAG_BYTES],
+    key: &[u8],
+) -> bool {
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key) else {
+        return false;
+    };
+    let mut signed = Vec::with_capacity(15);
+    signed.extend_from_slice(&MAGIC);
+    signed.push(PROTOCOL_VERSION);
+    signed.push(TYPE_AUTH_ALARM);
+    signed.extend_from_slice(&command_id.to_le_bytes());
+    signed.push(u8::from(active));
+    mac.update(&signed);
+    mac.verify_slice(tag).is_ok()
+}
+
+/// Resolves IPv4, IPv6 literals (bracketed or plain), and hostnames.
+pub fn resolve_target(host: &str, port: u16) -> Result<SocketAddr, String> {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() {
+        return Err("Adresse cible vide.".to_string());
+    }
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Adresse cible invalide « {host}:{port} »: {e}"))?
+        .next()
+        .ok_or_else(|| format!("Aucune adresse trouvée pour {host}"))
+}
+
+pub fn format_target(host: &str, port: u16) -> String {
+    let host = host.trim();
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
     }
 }
 

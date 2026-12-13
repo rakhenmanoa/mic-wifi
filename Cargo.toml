@@ -10,8 +10,11 @@ cpal = "0.15"
 cxx = "1.0"
 cxx-qt = "0.10"
 cxx-qt-lib = { version = "0.10", features = ["qt_full"] }
+hmac = "0.12"
 libc = "0.2"
 ringbuf = "0.4"
+sha2 = "0.10"
+socket2 = "0.6"
 
 [build-dependencies]
 cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
