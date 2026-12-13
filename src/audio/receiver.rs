@@ -1,4 +1,4 @@
-use audiopus::coder::Decoder;
+use audiopus::coder::{Decoder, GenericCtl};
 use audiopus::{Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
@@ -9,17 +9,17 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::{
     build_stream_with_fallback, now_millis, preferred_output_config, stream_error_handler,
-    BandFilter, VOICE_BAND_EDGE_HZ,
+    soft_clip, BandFilter, TAU,
 };
 use crate::protocol::{
     decode_packet, encode_packet, is_newer_sequence, verify_authenticated_alarm, Packet,
-    AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLES_PER_PACKET,
+    AUDIO_SAMPLE_RATE,
 };
 
 /// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
@@ -65,19 +65,19 @@ const UNDERRUN_RESUME_WINDOW: Duration = Duration::from_millis(150);
 /// phrase (jusqu'à 30 ms). Le tampon vide est donc seulement *mémorisé* ; il ne
 /// compte que si des échantillons reviennent presque aussitôt.
 #[derive(Default)]
-struct UnderrunTracker {
+pub(crate) struct UnderrunTracker {
     emptied_at: Option<Instant>,
 }
 
 impl UnderrunTracker {
     /// Le tampon vient de se vider en pleine lecture.
-    fn buffer_emptied(&mut self, now: Instant) {
+    pub(crate) fn buffer_emptied(&mut self, now: Instant) {
         self.emptied_at.get_or_insert(now);
     }
 
     /// Des échantillons sont à nouveau disponibles : renvoie `true` s'il s'agit
     /// de la reprise d'une vraie sous-urne.
-    fn samples_available(&mut self, now: Instant) -> bool {
+    pub(crate) fn samples_available(&mut self, now: Instant) -> bool {
         match self.emptied_at.take() {
             Some(at) => now.duration_since(at) <= UNDERRUN_RESUME_WINDOW,
             None => false,

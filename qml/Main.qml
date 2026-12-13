@@ -934,6 +934,15 @@ ApplicationWindow {
                 ToolTip.text: "Coupe les sifflements de réaction entre micro et haut-parleur"
                 onToggled: ctrl.set_feedback_suppressor_enabled(checked)
             }
+            VCheckBox {
+                checked: ctrl.threaded_encoder
+                enabled: !ctrl.emitter_running
+                text: "Encodage multithread"
+                ToolTip.visible: hovered
+                ToolTip.delay: 400
+                ToolTip.text: "Encode Opus et envoie les paquets sur un thread dédié; redémarrez le micro pour appliquer."
+                onToggled: ctrl.set_threaded_encoder_enabled(checked)
+            }
         }
 
         VCheckBox {
@@ -942,6 +951,16 @@ ApplicationWindow {
             checked: ctrl.feedback_suppressor
             text: "Anti-larsen (coupe les sifflements)"
             onToggled: ctrl.set_feedback_suppressor_enabled(checked)
+        }
+        VCheckBox {
+            visible: tx.touch
+            Layout.fillWidth: true
+            checked: ctrl.threaded_encoder
+            enabled: !ctrl.emitter_running
+            text: "Encodage multithread"
+            ToolTip.visible: hovered
+            ToolTip.text: "Encode Opus et envoie les paquets sur un thread dédié."
+            onToggled: ctrl.set_threaded_encoder_enabled(checked)
         }
 
         PttPad {

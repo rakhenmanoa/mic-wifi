@@ -75,21 +75,49 @@ fn ping_reports_round_trip_time() {
 #[test]
 #[ignore = "mesure manuelle : nécessite un périphérique de capture audio"]
 fn measure_packet_cadence() {
+    // Three runs each, with alternating order to reduce startup/order bias.
+    for modes in [[false, true], [true, false], [false, true]] {
+        for threaded_encoder in modes {
+            measure_packet_cadence_for_mode(threaded_encoder);
+        }
+    }
+}
+
+fn measure_packet_cadence_for_mode(threaded_encoder: bool) {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let port = sock.local_addr().unwrap().port();
-    let handle =
-        start_emitter("127.0.0.1", port, true, 1.0, true, None).expect("micro indisponible");
+    let handle = start_emitter(
+        "127.0.0.1",
+        port,
+        true,
+        1.0,
+        true,
+        threaded_encoder,
+        None,
+    )
+    .expect("micro indisponible");
+    let start = Instant::now();
 
     let mut arrivals = Vec::new();
     let mut payload_bytes = 0usize;
-    let start = Instant::now();
+    let mut lost_sequences = 0u32;
+    let mut previous_seq = None;
     let mut buf = [0u8; 2048];
     while start.elapsed() < Duration::from_millis(1500) {
         if let Ok((len, _)) = sock.recv_from(&mut buf) {
             arrivals.push(start.elapsed());
             payload_bytes += len.saturating_sub(14);
+            if let Some(Packet::OpusAudio { seq, .. }) = decode_packet(&buf[..len]) {
+                if let Some(previous) = previous_seq {
+                    let distance = seq.wrapping_sub(previous);
+                    if (1..(u32::MAX / 2)).contains(&distance) {
+                        lost_sequences += distance - 1;
+                    }
+                }
+                previous_seq = Some(seq);
+            }
         }
     }
     handle.stop();
@@ -100,8 +128,11 @@ fn measure_packet_cadence() {
         .collect();
     let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
     println!(
-        "{} paquets, intervalle moyen {:.2} ms, min {:.2} ms, max {:.2} ms, {:.0} octets utiles/paquet",
+        "encodeur {} : premier paquet {:.2} ms, {} paquets, pertes estimées {}, intervalle moyen {:.2} ms, min {:.2} ms, max {:.2} ms, {:.0} octets utiles/paquet",
+        if threaded_encoder { "threadé" } else { "direct" },
+        arrivals.first().copied().unwrap_or_default().as_secs_f64() * 1000.0,
         arrivals.len(),
+        lost_sequences,
         mean,
         gaps.iter().cloned().fold(f64::MAX, f64::min),
         gaps.iter().cloned().fold(0.0, f64::max),

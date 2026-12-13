@@ -23,6 +23,7 @@ pub mod qobject {
         #[qproperty(f32, alarm_volume)]
         #[qproperty(i32, receiver_prebuffer_ms)]
         #[qproperty(bool, feedback_suppressor)]
+        #[qproperty(bool, threaded_encoder)]
         #[qproperty(QString, microphone_list)]
         #[qproperty(i32, microphone_index)]
         #[qproperty(f32, mic_gain)]
@@ -69,6 +70,9 @@ pub mod qobject {
 
         #[qinvokable]
         fn set_feedback_suppressor_enabled(self: Pin<&mut WirelessMicController>, enabled: bool);
+
+        #[qinvokable]
+        fn set_threaded_encoder_enabled(self: Pin<&mut WirelessMicController>, enabled: bool);
 
         #[qinvokable]
         fn refresh_microphones(self: Pin<&mut WirelessMicController>);
@@ -158,6 +162,8 @@ pub struct WirelessMicControllerRust {
     receiver_prebuffer_ms: i32,
     /// Anti-larsen actif sur le micro (coupe les sifflements de réaction).
     feedback_suppressor: bool,
+    /// Encodage Opus hors du callback CPAL.
+    threaded_encoder: bool,
     /// Liste des microphones disponibles, séparés par des retours à la ligne.
     microphone_list: QString,
     /// Index du microphone choisi dans `microphone_list`.
@@ -220,6 +226,7 @@ impl Default for WirelessMicControllerRust {
             alarm_volume: 0.75,
             receiver_prebuffer_ms: crate::audio::VOICE_PREBUFFER_MS as i32,
             feedback_suppressor: true,
+            threaded_encoder: false,
             microphone_list: QString::from(&list_input_devices().join("\n")),
             microphone_index: 0,
             mic_gain: 1.2,
@@ -272,6 +279,7 @@ impl qobject::WirelessMicController {
         let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
         let gain = *self.mic_gain();
         let suppress_feedback = *self.feedback_suppressor();
+        let threaded_encoder = *self.threaded_encoder();
         let device_name = list_input_devices()
             .get(*self.microphone_index() as usize)
             .cloned();
@@ -282,6 +290,7 @@ impl qobject::WirelessMicController {
             transmitting,
             gain,
             suppress_feedback,
+            threaded_encoder,
             device_name.as_deref(),
         ) {
             Ok(handle) => {
@@ -366,6 +375,13 @@ impl qobject::WirelessMicController {
         }
     }
 
+    pub fn set_threaded_encoder_enabled(mut self: Pin<&mut Self>, enabled: bool) {
+        // Ce réglage prend effet au prochain démarrage de l'émetteur.
+        if !*self.emitter_running() {
+            self.as_mut().set_threaded_encoder(enabled);
+        }
+    }
+
     pub fn refresh_microphones(mut self: Pin<&mut Self>) {
         let devices = list_input_devices();
         let joined = devices.join("\n");
@@ -402,6 +418,7 @@ impl qobject::WirelessMicController {
             let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
             let gain = *self.mic_gain();
             let suppress_feedback = *self.feedback_suppressor();
+            let threaded_encoder = *self.threaded_encoder();
             let device_name = devices.get(clamped as usize).cloned();
 
             match start_emitter(
@@ -410,6 +427,7 @@ impl qobject::WirelessMicController {
                 transmitting,
                 gain,
                 suppress_feedback,
+                threaded_encoder,
                 device_name.as_deref(),
             ) {
                 Ok(handle) => {
@@ -573,6 +591,7 @@ impl qobject::WirelessMicController {
             transmitting,
             *self.mic_gain(),
             *self.feedback_suppressor(),
+            *self.threaded_encoder(),
             device_name.as_deref(),
         )
     }

@@ -1,25 +1,26 @@
 use crate::feedback::{Biquad, FeedbackSuppressor};
 mod receiver;
 use crate::protocol::{
-    decode_packet, encode_authenticated_alarm, encode_opus_into, encode_packet, is_newer_sequence,
-    resolve_target, verify_authenticated_alarm, Packet, AUDIO_SAMPLE_RATE,
-    MAX_AUDIO_SAMPLES_PER_PACKET,
+    decode_packet, encode_authenticated_alarm, encode_opus_into, encode_packet, resolve_target,
+    Packet, AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLES_PER_PACKET,
 };
-use audiopus::coder::{Decoder, Encoder, GenericCtl};
+use audiopus::coder::{Decoder, Encoder};
 use audiopus::{Application, Bitrate, Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 pub use receiver::{
-    start_receiver, ReceiverHandle, ReceiverState, VOICE_PREBUFFER_MAX_MS, VOICE_PREBUFFER_MIN_MS,
+    start_receiver, ReceiverHandle, VOICE_PREBUFFER_MAX_MS, VOICE_PREBUFFER_MIN_MS,
     VOICE_PREBUFFER_MS,
 };
+pub(super) use receiver::UnderrunTracker;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::f32::consts::TAU;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Mode du codec. `LowDelay` (CELT seul, sans le délai de compensation de
@@ -236,12 +237,16 @@ impl EmitterState {
 pub struct EmitterHandle {
     pub state: Arc<EmitterState>,
     _stream: Stream,
+    encoder_thread: Option<JoinHandle<()>>,
 }
 
 impl EmitterHandle {
     pub fn stop(self) {
         self.state.running.store(false, Ordering::Relaxed);
         drop(self._stream);
+        if let Some(thread) = self.encoder_thread {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -395,6 +400,7 @@ pub fn start_emitter(
     initial_transmitting: bool,
     initial_gain: f32,
     suppress_feedback: bool,
+    threaded_encoder: bool,
     device_name: Option<&str>,
 ) -> Result<EmitterHandle, String> {
     let target_addr = resolve_target(target_ip, port)?;
@@ -447,6 +453,61 @@ pub fn start_emitter(
     // Anti-larsen : analyse et coupe-bandes appliqués au signal capté, avant
     // décimation et compression, pour casser la boucle au plus tôt.
     let mut suppressor = FeedbackSuppressor::new(in_rate as f32);
+
+    // Optional bounded handoff keeps Opus encoding and UDP writes off the
+    // real-time CPAL callback. A full queue drops one frame instead of
+    // blocking microphone capture or accumulating latency.
+    let (threaded_sender, encoder_thread) = if threaded_encoder {
+        let (sender, receiver) = mpsc::sync_channel::<(u32, [i16; OPUS_FRAME_SAMPLES])>(4);
+        let worker_socket = socket
+            .try_clone()
+            .map_err(|e| format!("Impossible de dupliquer le socket UDP: {e}"))?;
+        let worker_state = Arc::clone(&state);
+        let worker = thread::Builder::new()
+            .name("mic-opus-encoder".into())
+            .spawn(move || {
+                let Ok(mut encoder) = Encoder::new(
+                    OpusRate::Hz16000,
+                    OpusChannels::Mono,
+                    OPUS_APPLICATION,
+                ) else {
+                    eprintln!("Initialisation du codec Opus impossible dans le thread audio");
+                    return;
+                };
+                if encoder
+                    .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
+                    .is_err()
+                {
+                    eprintln!("Réglage du débit Opus impossible dans le thread audio");
+                    return;
+                }
+                let _ = encoder.set_inband_fec(true);
+                let _ = encoder.set_packet_loss_perc(10);
+                let mut encoded = vec![0_u8; 512];
+                let mut datagram = Vec::with_capacity(512);
+                while let Ok((frame_seq, frame)) = receiver.recv() {
+                    if !worker_state.running.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(len) = encoder.encode(&frame, &mut encoded) else {
+                        continue;
+                    };
+                    encode_opus_into(
+                        frame_seq,
+                        AUDIO_SAMPLE_RATE,
+                        &encoded[..len],
+                        &mut datagram,
+                    );
+                    if worker_socket.send_to(&datagram, target_addr).is_ok() {
+                        worker_state.tx_packets.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+            .map_err(|e| format!("Impossible de démarrer le thread Opus: {e}"))?;
+        (Some(sender), Some(worker))
+    } else {
+        (None, None)
+    };
 
     // Voix compressée en Opus (32 kbps mono au lieu de 256 kbps de PCM16) :
     // dix fois moins d'airtime Wi-Fi, donc moins de gigue, avec trames de
@@ -529,6 +590,17 @@ pub fn start_emitter(
         // Encodage direct depuis le tampon : tampons réutilisés, donc aucune
         // allocation par paquet dans le callback temps réel.
         while pending_samples.len() >= OPUS_FRAME_SAMPLES {
+            if let Some(sender) = &threaded_sender {
+                let mut frame = [0_i16; OPUS_FRAME_SAMPLES];
+                frame.copy_from_slice(&pending_samples[..OPUS_FRAME_SAMPLES]);
+                let frame_seq = seq;
+                seq = seq.wrapping_add(1);
+                let _ = match sender.try_send((frame_seq, frame)) {
+                    Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => (),
+                };
+                pending_samples.drain(..OPUS_FRAME_SAMPLES);
+                continue;
+            }
             let Ok(len) = encoder.encode(&pending_samples[..OPUS_FRAME_SAMPLES], &mut opus_packet)
             else {
                 // Refus du codec (trame invalide) : on jette la trame pour
@@ -608,6 +680,7 @@ pub fn start_emitter(
     Ok(EmitterHandle {
         state,
         _stream: stream,
+        encoder_thread,
     })
 }
 
