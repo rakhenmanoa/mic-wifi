@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod bridge;
+mod feedback;
 mod protocol;
 mod theme;
 
