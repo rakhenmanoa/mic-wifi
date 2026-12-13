@@ -10,6 +10,7 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(QString, local_ip)]
         #[qproperty(QString, target_ip)]
+        #[qproperty(QString, alarm_key)]
         #[qproperty(i32, udp_port)]
         #[qproperty(bool, emitter_running)]
         #[qproperty(bool, receiver_running)]
@@ -28,6 +29,7 @@ pub mod qobject {
         #[qproperty(QString, status_text)]
         #[qproperty(i32, tx_packets)]
         #[qproperty(i32, rx_packets)]
+        #[qproperty(i32, rx_buffer_dropped)]
         #[qproperty(bool, ping_in_flight)]
         #[qproperty(i32, ping_ms)]
         #[qproperty(QString, theme_page)]
@@ -91,14 +93,14 @@ pub mod qobject {
 }
 
 use crate::audio::{
-    list_input_devices, ping_target, send_control_packet, start_emitter, start_receiver,
-    EmitterHandle, ReceiverHandle,
+    list_input_devices, now_millis, ping_target, send_authenticated_alarm, start_emitter,
+    start_receiver, EmitterHandle, ReceiverHandle,
 };
-use crate::protocol::{detect_local_ip, Packet, DEFAULT_UDP_PORT};
+use crate::protocol::{detect_local_ip, format_target, DEFAULT_UDP_PORT};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -112,13 +114,28 @@ const AUDIO_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Copies supplémentaires d'un paquet d'alarme et délai entre elles.
 const ALARM_EXTRA_COPIES: u32 = 2;
 const ALARM_COPY_SPACING: Duration = Duration::from_millis(40);
+static LAST_ALARM_COMMAND_ID: AtomicU64 = AtomicU64::new(0);
+
+fn next_alarm_command_id() -> u64 {
+    let mut next = now_millis();
+    loop {
+        let previous = LAST_ALARM_COMMAND_ID.load(Ordering::Relaxed);
+        next = next.max(previous.saturating_add(1));
+        if LAST_ALARM_COMMAND_ID
+            .compare_exchange_weak(previous, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return next;
+        }
+    }
+}
 
 /// Renvoie le paquet d'alarme en arrière-plan (jamais sur le fil Qt).
-fn send_alarm_repeats(target: String, port: u16, active: bool) {
+fn send_alarm_repeats(target: String, port: u16, active: bool, command_id: u64, key: String) {
     thread::spawn(move || {
         for _ in 0..ALARM_EXTRA_COPIES {
             thread::sleep(ALARM_COPY_SPACING);
-            let _ = send_control_packet(&target, port, &Packet::Alarm { active });
+            let _ = send_authenticated_alarm(&target, port, active, command_id, &key);
         }
     });
 }
@@ -126,6 +143,7 @@ fn send_alarm_repeats(target: String, port: u16, active: bool) {
 pub struct WirelessMicControllerRust {
     local_ip: QString,
     target_ip: QString,
+    alarm_key: QString,
     udp_port: i32,
     emitter_running: bool,
     receiver_running: bool,
@@ -148,6 +166,7 @@ pub struct WirelessMicControllerRust {
     status_text: QString,
     tx_packets: i32,
     rx_packets: i32,
+    rx_buffer_dropped: i32,
     /// Vrai pendant qu'un Ping attend sa réponse (retour visuel dans l'UI).
     ping_in_flight: bool,
     /// Dernier aller-retour mesuré en millisecondes, `-1` si inconnu ou échec.
@@ -188,6 +207,7 @@ impl Default for WirelessMicControllerRust {
         Self {
             local_ip: QString::from(&ip),
             target_ip: QString::from("127.0.0.1"),
+            alarm_key: QString::from(""),
             udp_port: i32::from(DEFAULT_UDP_PORT),
             emitter_running: false,
             receiver_running: false,
@@ -206,6 +226,7 @@ impl Default for WirelessMicControllerRust {
             status_text: QString::from("Prêt — choisissez Émetteur, Récepteur, ou les deux."),
             tx_packets: 0,
             rx_packets: 0,
+            rx_buffer_dropped: 0,
             ping_in_flight: false,
             ping_ms: -1,
             theme_page: QString::from(&theme.page),
@@ -247,6 +268,7 @@ impl qobject::WirelessMicController {
 
         let target = self.target_ip().to_string();
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let endpoint = format_target(&target, port);
         let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
         let gain = *self.mic_gain();
         let suppress_feedback = *self.feedback_suppressor();
@@ -254,13 +276,19 @@ impl qobject::WirelessMicController {
             .get(*self.microphone_index() as usize)
             .cloned();
 
-        match start_emitter(&target, port, transmitting, gain, suppress_feedback, device_name.as_deref()) {
+        match start_emitter(
+            &target,
+            port,
+            transmitting,
+            gain,
+            suppress_feedback,
+            device_name.as_deref(),
+        ) {
             Ok(handle) => {
                 self.as_mut().rust_mut().emitter = Some(handle);
                 self.as_mut().set_emitter_running(true);
-                self.as_mut().set_status_text(QString::from(&format!(
-                    "Micro sans fil actif → {target}:{port}"
-                )));
+                self.as_mut()
+                    .set_status_text(QString::from(&format!("Micro sans fil actif → {endpoint}")));
                 self.as_mut().ensure_telemetry_thread();
             }
             Err(err) => {
@@ -370,17 +398,25 @@ impl qobject::WirelessMicController {
 
             let target = self.target_ip().to_string();
             let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+            let endpoint = format_target(&target, port);
             let transmitting = !*self.push_to_talk_mode() || *self.ptt_pressed();
             let gain = *self.mic_gain();
             let suppress_feedback = *self.feedback_suppressor();
             let device_name = devices.get(clamped as usize).cloned();
 
-            match start_emitter(&target, port, transmitting, gain, suppress_feedback, device_name.as_deref()) {
+            match start_emitter(
+                &target,
+                port,
+                transmitting,
+                gain,
+                suppress_feedback,
+                device_name.as_deref(),
+            ) {
                 Ok(handle) => {
                     self.as_mut().rust_mut().emitter = Some(handle);
                     self.as_mut().set_emitter_running(true);
                     self.as_mut().set_status_text(QString::from(&format!(
-                        "Micro sans fil actif → {target}:{port}"
+                        "Micro sans fil actif → {endpoint}"
                     )));
                 }
                 Err(err) => {
@@ -406,17 +442,20 @@ impl qobject::WirelessMicController {
         let next = !*self.remote_alarm_sent();
         let target = self.target_ip().to_string();
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
-        match send_control_packet(&target, port, &Packet::Alarm { active: next }) {
+        let endpoint = format_target(&target, port);
+        let key = self.alarm_key().to_string();
+        let command_id = next_alarm_command_id();
+        match send_authenticated_alarm(&target, port, next, command_id, &key) {
             Ok(()) => {
                 // UDP ne garantit rien et le Wi-Fi perd des datagrammes : pour un
                 // signal de sécurité, deux copies suivent, très légèrement
                 // espacées. Le récepteur ignore les doublons.
-                send_alarm_repeats(target.clone(), port, next);
+                send_alarm_repeats(target.clone(), port, next, command_id, key);
                 self.as_mut().set_remote_alarm_sent(next);
                 let msg = if next {
-                    format!("Signal ALARME envoyé à {target}:{port}")
+                    format!("Signal ALARME envoyé à {endpoint}")
                 } else {
-                    format!("Signal FIN D'ALARME envoyé à {target}:{port}")
+                    format!("Signal FIN D'ALARME envoyé à {endpoint}")
                 };
                 self.as_mut().set_status_text(QString::from(&msg));
             }
@@ -458,6 +497,7 @@ impl qobject::WirelessMicController {
     pub fn send_ping(mut self: Pin<&mut Self>) {
         let target = self.target_ip().to_string();
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let endpoint = format_target(&target, port);
 
         // Un seul ping à la fois, et jamais sur le fil Qt : l'attente du Pong
         // peut durer jusqu'à PING_TIMEOUT.
@@ -470,7 +510,7 @@ impl qobject::WirelessMicController {
         let qt_thread = self.qt_thread();
         self.as_mut().set_ping_in_flight(true);
         self.as_mut()
-            .set_status_text(QString::from(&format!("Ping vers {target}:{port}…")));
+            .set_status_text(QString::from(&format!("Ping vers {endpoint}…")));
 
         thread::spawn(move || {
             let result = ping_target(&target, port, PING_TIMEOUT);
@@ -483,7 +523,7 @@ impl qobject::WirelessMicController {
                     Ok(rtt) => {
                         let ms = rtt.as_millis().max(1) as i32;
                         qobj.as_mut().set_ping_ms(ms);
-                        format!("Réponse de {target}:{port} en {ms} ms")
+                        format!("Réponse de {endpoint} en {ms} ms")
                     }
                     Err(err) => {
                         qobj.as_mut().set_ping_ms(-1);
@@ -501,9 +541,10 @@ impl qobject::WirelessMicController {
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
         let alarm_vol = *self.alarm_volume();
         let prebuffer = *self.receiver_prebuffer_ms() as u32;
+        let alarm_key = self.alarm_key().to_string();
         let qt_thread = self.qt_thread();
 
-        let handle = start_receiver(port, alarm_vol, move |active| {
+        let handle = start_receiver(port, alarm_vol, alarm_key, move |active| {
             let _ = qt_thread.queue(move |mut qobj| {
                 qobj.as_mut().set_alarm_active(active);
                 let msg = if active {
@@ -599,9 +640,8 @@ impl qobject::WirelessMicController {
                         .set_status_text(QString::from("Micro rétabli."));
                 }
                 Err(_) => {
-                    self.as_mut().set_status_text(QString::from(
-                        "Micro perdu — nouvelle tentative…",
-                    ));
+                    self.as_mut()
+                        .set_status_text(QString::from("Micro perdu — nouvelle tentative…"));
                 }
             }
         }
@@ -648,11 +688,19 @@ impl qobject::WirelessMicController {
                             .as_ref()
                             .map(|r| r.state.rx_packets() as i32)
                             .unwrap_or(0);
+                        let rx_dropped = qobj
+                            .as_ref()
+                            .rust()
+                            .receiver
+                            .as_ref()
+                            .map(|r| r.state.rx_buffer_dropped().min(i32::MAX as u64) as i32)
+                            .unwrap_or(0);
 
                         qobj.as_mut().set_mic_level(mic_lvl);
                         qobj.as_mut().set_tx_packets(tx_cnt);
                         qobj.as_mut().set_rx_level(rx_lvl);
                         qobj.as_mut().set_rx_packets(rx_cnt);
+                        qobj.as_mut().set_rx_buffer_dropped(rx_dropped);
                         qobj.as_mut().recover_audio();
                     })
                     .is_err()
@@ -665,9 +713,7 @@ impl qobject::WirelessMicController {
 
     fn maybe_stop_telemetry(self: Pin<&mut Self>) {
         if !*self.emitter_running() && !*self.receiver_running() {
-            self.rust()
-                .telemetry_running
-                .store(false, Ordering::SeqCst);
+            self.rust().telemetry_running.store(false, Ordering::SeqCst);
         }
     }
 }
