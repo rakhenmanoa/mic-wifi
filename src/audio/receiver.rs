@@ -1,0 +1,663 @@
+use audiopus::coder::Decoder;
+use audiopus::{Channels as OpusChannels, SampleRate as OpusRate};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, Stream, StreamConfig};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::HeapRb;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::HashMap;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::{
+    build_stream_with_fallback, now_millis, preferred_output_config, stream_error_handler,
+    BandFilter, VOICE_BAND_EDGE_HZ,
+};
+use crate::protocol::{
+    decode_packet, encode_packet, is_newer_sequence, verify_authenticated_alarm, Packet,
+    AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLES_PER_PACKET,
+};
+
+/// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
+/// PREBUFFER (5 à 80 ms, réglable dans l'UI) : réserve minimale avant de
+///                    (re)prendre la lecture. Elle est alignée sur un paquet
+///                    pour démarrer dès le premier datagramme reçu. Si une
+///                    sous-urne survient (gigue Wi-Fi), la cible monte de 5 ms
+///                    par incident jusqu'à 30 ms, puis redescend vers la valeur
+///                    choisie après 5 s de lecture stable.
+/// MAX (80 ms)      : plafond absolu, au-delà on supprime le plus ancien (rafale
+///                    Wi-Fi) pour rester en temps réel au lieu d'accumuler.
+/// DRAIN            : asservissement qui ramène l'occupation vers la cible. Sans
+///                    lui, chaque rafale Wi-Fi laissait sa durée en retard
+///                    définitif (mesuré : 80 ms après quelques rafales).
+pub const VOICE_PREBUFFER_MS: u32 = 5;
+/// Bornes du pré-tampon réglable depuis l'interface (millisecondes).
+pub const VOICE_PREBUFFER_MIN_MS: u32 = 5;
+pub const VOICE_PREBUFFER_MAX_MS: u32 = 80;
+pub const VOICE_PREBUFFER_SAMPLES: usize = (VOICE_PREBUFFER_MS as usize) * 16;
+const VOICE_MAX_PREBUFFER_SAMPLES: usize = 480;
+const VOICE_PREBUFFER_STEP: usize = 80;
+pub const VOICE_MAX_BUFFER_SAMPLES: usize = 1280;
+/// Écart toléré au-dessus de la cible avant d'agir (5 ms).
+const VOICE_DRAIN_DEADBAND_SAMPLES: usize = 80;
+/// Au-delà de cet écart (15 ms), on retire une trame entière (5 ms) par
+/// remplissage : la réserve se résorbe en quelques dizaines de millisecondes
+/// au lieu de rester bloquée.
+const VOICE_DRAIN_COARSE_SAMPLES: usize = 240;
+/// Rattrapage fin, appliqué dans la zone morte : on consomme 2 % plus vite,
+/// soit 34 centièmes de ton, inaudible sur de la parole, et seulement le temps
+/// de revenir à la cible.
+const VOICE_DRAIN_RATIO: f64 = 0.02;
+
+/// Fenêtre dans laquelle les paquets doivent reprendre pour qu'un tampon vide
+/// compte comme une sous-urne de gigue (et non comme une fin de parole).
+const UNDERRUN_RESUME_WINDOW: Duration = Duration::from_millis(150);
+
+/// Distingue une vraie sous-urne de gigue Wi-Fi d'un simple silence.
+///
+/// Quand l'émetteur est en Push-to-Talk, relâcher la touche arrête les paquets
+/// et vide le tampon du récepteur : ce n'est pas un incident réseau. Compter
+/// chaque relâchement comme une sous-urne gonflait la réserve de 5 ms à chaque
+/// phrase (jusqu'à 30 ms). Le tampon vide est donc seulement *mémorisé* ; il ne
+/// compte que si des échantillons reviennent presque aussitôt.
+#[derive(Default)]
+struct UnderrunTracker {
+    emptied_at: Option<Instant>,
+}
+
+impl UnderrunTracker {
+    /// Le tampon vient de se vider en pleine lecture.
+    fn buffer_emptied(&mut self, now: Instant) {
+        self.emptied_at.get_or_insert(now);
+    }
+
+    /// Des échantillons sont à nouveau disponibles : renvoie `true` s'il s'agit
+    /// de la reprise d'une vraie sous-urne.
+    fn samples_available(&mut self, now: Instant) -> bool {
+        match self.emptied_at.take() {
+            Some(at) => now.duration_since(at) <= UNDERRUN_RESUME_WINDOW,
+            None => false,
+        }
+    }
+}
+
+/// Shared telemetry and controls for the wireless mic receiver & siren.
+pub struct ReceiverState {
+    pub running: AtomicBool,
+    pub alarm_active: AtomicBool,
+    pub alarm_volume_bits: AtomicU32,
+    pub rx_level_bits: AtomicU32,
+    pub rx_packets: AtomicU64,
+    /// Échantillons écartés à l'insertion ou pendant le rattrapage du tampon.
+    pub rx_buffer_dropped: AtomicU64,
+    /// Sample rate announced by the latest audio packet (Hz), used by the
+    /// playback thread so a peer sending a different rate still sounds right.
+    pub input_rate: AtomicU32,
+    /// Réserve minimale demandée par l'utilisateur, en millisecondes. Un réseau
+    /// stable supporte la valeur minimale ; sur Wi-Fi instable, l'augmenter
+    /// échange un peu de latence contre beaucoup moins de coupures.
+    pub prebuffer_ms: AtomicU32,
+    /// Le flux de sortie est tombé en panne : il faut le rouvrir.
+    pub stream_failed: Arc<AtomicBool>,
+}
+
+impl ReceiverState {
+    pub fn new(alarm_volume: f32) -> Arc<Self> {
+        Arc::new(Self {
+            running: AtomicBool::new(true),
+            alarm_active: AtomicBool::new(false),
+            alarm_volume_bits: AtomicU32::new(alarm_volume.clamp(0.0, 1.0).to_bits()),
+            rx_level_bits: AtomicU32::new(0.0_f32.to_bits()),
+            rx_packets: AtomicU64::new(0),
+            rx_buffer_dropped: AtomicU64::new(0),
+            input_rate: AtomicU32::new(AUDIO_SAMPLE_RATE),
+            prebuffer_ms: AtomicU32::new(VOICE_PREBUFFER_MS),
+            stream_failed: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Sets the user-requested jitter-buffer floor, in milliseconds.
+    pub fn set_prebuffer_ms(&self, ms: u32) {
+        self.prebuffer_ms.store(
+            ms.clamp(VOICE_PREBUFFER_MIN_MS, VOICE_PREBUFFER_MAX_MS),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Current jitter-buffer floor in samples (16 samples per millisecond).
+    pub fn prebuffer_samples(&self) -> usize {
+        (self
+            .prebuffer_ms
+            .load(Ordering::Relaxed)
+            .clamp(VOICE_PREBUFFER_MIN_MS, VOICE_PREBUFFER_MAX_MS) as usize)
+            * 16
+    }
+
+    pub fn set_alarm_active(&self, active: bool) {
+        self.alarm_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn set_alarm_volume(&self, volume: f32) {
+        self.alarm_volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn rx_level(&self) -> f32 {
+        f32::from_bits(self.rx_level_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn rx_packets(&self) -> u64 {
+        self.rx_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn rx_buffer_dropped(&self) -> u64 {
+        self.rx_buffer_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn stream_failed(&self) -> bool {
+        self.stream_failed.load(Ordering::Relaxed)
+    }
+}
+
+pub struct ReceiverHandle {
+    pub state: Arc<ReceiverState>,
+    _stream: Stream,
+    udp_thread: Option<JoinHandle<()>>,
+}
+
+impl ReceiverHandle {
+    pub fn stop(mut self) {
+        self.state.running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.udp_thread.take() {
+            let _ = handle.join();
+        }
+        drop(self._stream);
+    }
+}
+
+/// Prefer one dual-stack IPv6 socket. Fall back to IPv4-only on platforms that
+/// do not support dual-stack UDP sockets.
+fn bind_udp_receiver(port: u16) -> io::Result<UdpSocket> {
+    let ipv6_local = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    let ipv6 = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).and_then(|socket| {
+        socket.set_only_v6(false)?;
+        socket.bind(&ipv6_local.into())?;
+        Ok(socket)
+    });
+    match ipv6 {
+        Ok(socket) => Ok(socket.into()),
+        Err(ipv6_error) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).map_err(|ipv4_error| {
+            io::Error::new(
+                ipv4_error.kind(),
+                format!("IPv6 indisponible ({ipv6_error}); IPv4 impossible ({ipv4_error})"),
+            )
+        }),
+    }
+}
+
+/// Starts listening on UDP `port`, playing incoming voice audio and optional alarm siren.
+pub fn start_receiver<F>(
+    port: u16,
+    initial_alarm_volume: f32,
+    alarm_key: String,
+    on_alarm_changed: F,
+) -> Result<ReceiverHandle, String>
+where
+    F: Fn(bool) + Send + 'static,
+{
+    let socket = bind_udp_receiver(port)
+        .map_err(|e| format!("Impossible d'écouter sur le port UDP {port}: {e}"))?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .map_err(|e| format!("Configuration timeout UDP impossible: {e}"))?;
+
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "Aucun haut-parleur / sortie audio détecté".to_string())?;
+    let supported_config = preferred_output_config(&device)?;
+
+    let sample_format = supported_config.sample_format();
+    let config: StreamConfig = supported_config.into();
+    let channels = config.channels.max(1) as usize;
+    let out_rate = config.sample_rate.0.max(8000);
+
+    if !matches!(
+        sample_format,
+        SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+    ) {
+        return Err(format!(
+            "Format audio sortie non supporté: {sample_format:?}"
+        ));
+    }
+
+    let state = ReceiverState::new(initial_alarm_volume);
+    let rb = HeapRb::<i16>::new(AUDIO_SAMPLE_RATE as usize);
+    let (mut prod, mut cons) = rb.split();
+
+    let out_state = Arc::clone(&state);
+
+    let mut resample_acc: f64 = 0.0;
+    let mut current_sample: f32 = 0.0;
+    let mut next_sample: f32 = 0.0;
+    let mut siren_phase: f32 = 0.0;
+    let mut siren_lfo_phase: f32 = 0.0;
+    // Rampe anti-clic (montée/descente douce quand la voix démarre ou se tait)
+    // et filtre de sortie anti-image de l'interpolation.
+    let mut voice_gain: f32 = 0.0;
+    let mut out_filter: Option<(u32, BandFilter)> = None;
+    // Pré-tampon adaptatif : démarre au minimum puis s'élargit si la gigue
+    // Wi-Fi provoque des sous-urnes, et redescend quand le réseau est stable.
+    let mut prebuffer_target = VOICE_PREBUFFER_SAMPLES;
+    let mut last_underrun: Option<Instant> = None;
+    let mut underruns = UnderrunTracker::default();
+    let mut last_decay = Instant::now();
+    let mut buffer_started = false;
+
+    let fill_mono = move |out_len: usize, out_mono: &mut Vec<f32>| {
+        out_mono.clear();
+        out_mono.reserve(out_len);
+
+        let alarm_on = out_state.alarm_active.load(Ordering::Relaxed);
+        let alarm_vol = f32::from_bits(out_state.alarm_volume_bits.load(Ordering::Relaxed));
+        // Le débit d'entrée peut changer d'un émetteur à l'autre : on le relit
+        // à chaque remplissage au lieu de supposer 16 kHz en dur.
+        let in_rate = out_state
+            .input_rate
+            .load(Ordering::Relaxed)
+            .clamp(8_000, 96_000);
+        let mut step = in_rate as f64 / out_rate as f64;
+        let mut sum_sq = 0.0_f64;
+        // Une sous-urne ne produit plus un saut brutal : la voix s'éteint en
+        // 4 ms et remonte de même quand les paquets reviennent.
+        let ramp = 1.0 / (0.004 * out_rate as f32);
+        // L'interpolation linéaire laisse passer des images au-delà de la
+        // bande utile : on les coupe sans toucher au contenu parlé.
+        let band_edge = 0.45 * in_rate.min(out_rate) as f32;
+        if out_filter.as_ref().is_none_or(|(rate, _)| *rate != in_rate) {
+            out_filter = Some((in_rate, BandFilter::low_pass(out_rate as f32, band_edge)));
+        }
+
+        let now = Instant::now();
+        // Plancher choisi par l'utilisateur : la cible adaptative ne descend
+        // jamais sous lui et s'y recale dès qu'il change.
+        let prebuffer_floor = out_state.prebuffer_samples();
+        if prebuffer_target < prebuffer_floor {
+            prebuffer_target = prebuffer_floor;
+        }
+
+        // Filet de sécurité contre une accumulation sans fin.
+        let mut dropped = 0_u64;
+        while cons.occupied_len() > VOICE_MAX_BUFFER_SAMPLES {
+            if cons.try_pop().is_some() {
+                dropped += 1;
+            }
+        }
+        // Asservissement de la réserve : elle doit revenir vers la cible, sinon
+        // chaque rafale Wi-Fi laisse sa durée en retard permanent (le curseur
+        // « Tampon » ne pouvait alors plus rien changer).
+        let occupied = cons.occupied_len();
+        if occupied > prebuffer_target + VOICE_DRAIN_COARSE_SAMPLES {
+            // Une trame de 5 ms par remplissage : la réserve fond en quelques
+            // dizaines de millisecondes, sans coupure longue.
+            for _ in 0..VOICE_PREBUFFER_STEP {
+                if cons.try_pop().is_some() {
+                    dropped += 1;
+                }
+            }
+        } else if occupied > prebuffer_target + VOICE_DRAIN_DEADBAND_SAMPLES {
+            // Zone fine : on consomme très légèrement plus vite jusqu'à la
+            // cible, sans jamais sauter d'échantillon.
+            step *= 1.0 + VOICE_DRAIN_RATIO;
+        }
+        if dropped > 0 {
+            out_state
+                .rx_buffer_dropped
+                .fetch_add(dropped, Ordering::Relaxed);
+        }
+        if buffer_started && cons.occupied_len() == 0 {
+            // Tampon vide : on ré-arme. On ne sait pas encore s'il s'agit de
+            // gigue ou d'une fin de parole (PTT relâché) : la réserve ne sera
+            // élargie que si les paquets reprennent tout de suite.
+            buffer_started = false;
+            underruns.buffer_emptied(now);
+        } else if !buffer_started && cons.occupied_len() > 0 && underruns.samples_available(now) {
+            // Reprise rapide : vraie sous-urne, on élargit la réserve (5 ms).
+            prebuffer_target =
+                (prebuffer_target + VOICE_PREBUFFER_STEP).min(VOICE_MAX_PREBUFFER_SAMPLES);
+            last_underrun = Some(now);
+        } else if now.duration_since(last_decay) >= Duration::from_secs(5) {
+            // 5 s sans sous-urne : on redescend vers la réserve choisie.
+            last_decay = now;
+            let stable =
+                last_underrun.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+            if stable {
+                prebuffer_target = prebuffer_target
+                    .saturating_sub(VOICE_PREBUFFER_STEP)
+                    .max(prebuffer_floor);
+            }
+        }
+        if !buffer_started && cons.occupied_len() >= prebuffer_target {
+            buffer_started = true;
+        }
+        let voice_ready = buffer_started;
+
+        for _ in 0..out_len {
+            resample_acc += step;
+            while resample_acc >= 1.0 {
+                resample_acc -= 1.0;
+                current_sample = next_sample;
+                next_sample = if voice_ready {
+                    cons.try_pop()
+                        .map(|s| s as f32 / i16::MAX as f32)
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+            }
+            let frac = resample_acc as f32;
+            let target = if voice_ready { 1.0 } else { 0.0 };
+            voice_gain += (target - voice_gain).clamp(-ramp, ramp);
+            let voice = (current_sample + (next_sample - current_sample) * frac) * voice_gain;
+
+            let siren = if alarm_on {
+                // Two-tone / swept emergency siren between 680 Hz and 1180 Hz at 2.4 Hz.
+                siren_lfo_phase = (siren_lfo_phase + 2.4 / out_rate as f32) % 1.0;
+                let freq = if siren_lfo_phase < 0.5 { 680.0 } else { 1180.0 };
+                siren_phase = (siren_phase + freq / out_rate as f32) % 1.0;
+                (siren_phase * TAU).sin() * alarm_vol * 0.65
+            } else {
+                0.0
+            };
+
+            let clean_voice = match out_filter.as_mut() {
+                Some((_, filter)) => filter.process(voice),
+                None => voice,
+            };
+            let mixed = soft_clip(clean_voice + siren);
+            sum_sq += (mixed as f64) * (mixed as f64);
+            out_mono.push(mixed);
+        }
+
+        let rms = if out_len == 0 {
+            0.0
+        } else {
+            (sum_sq / out_len as f64).sqrt() as f32
+        };
+        out_state
+            .rx_level_bits
+            .store((rms * 2.2).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    };
+
+    let fill_shared: Arc<Mutex<dyn FnMut(usize, &mut Vec<f32>) + Send>> =
+        Arc::new(Mutex::new(fill_mono));
+
+    let build_output = |cfg: &StreamConfig| -> Result<Stream, cpal::BuildStreamError> {
+        match sample_format {
+            SampleFormat::F32 => device.build_output_stream(
+                cfg,
+                {
+                    let fill = Arc::clone(&fill_shared);
+                    let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
+                    move |data: &mut [f32], _| {
+                        let frames = data.len() / channels;
+                        (*fill.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))(
+                            frames,
+                            &mut scratch_mono,
+                        );
+                        for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
+                            let s = scratch_mono[i];
+                            frame.fill(s);
+                        }
+                    }
+                },
+                stream_error_handler(Arc::clone(&state.stream_failed), "sortie"),
+                None,
+            ),
+            SampleFormat::I16 => device.build_output_stream(
+                cfg,
+                {
+                    let fill = Arc::clone(&fill_shared);
+                    let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
+                    move |data: &mut [i16], _| {
+                        let frames = data.len() / channels;
+                        (*fill.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))(
+                            frames,
+                            &mut scratch_mono,
+                        );
+                        for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
+                            let s = (scratch_mono[i] * i16::MAX as f32) as i16;
+                            frame.fill(s);
+                        }
+                    }
+                },
+                stream_error_handler(Arc::clone(&state.stream_failed), "sortie"),
+                None,
+            ),
+            SampleFormat::U16 => device.build_output_stream(
+                cfg,
+                {
+                    let fill = Arc::clone(&fill_shared);
+                    let mut scratch_mono: Vec<f32> = Vec::with_capacity(2048);
+                    move |data: &mut [u16], _| {
+                        let frames = data.len() / channels;
+                        (*fill.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))(
+                            frames,
+                            &mut scratch_mono,
+                        );
+                        for (i, frame) in data.chunks_exact_mut(channels).enumerate() {
+                            let s = ((scratch_mono[i] * 0.5 + 0.5) * u16::MAX as f32) as u16;
+                            frame.fill(s);
+                        }
+                    }
+                },
+                stream_error_handler(Arc::clone(&state.stream_failed), "sortie"),
+                None,
+            ),
+            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+        }
+    };
+
+    let stream = build_stream_with_fallback(&config, build_output)
+        .map_err(|e| format!("Impossible d'ouvrir le flux audio sortie: {e}"))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Impossible de démarrer la lecture audio: {e}"))?;
+
+    // Décodeur Opus du flux entrant. Un pair plus ancien peut encore envoyer
+    // du PCM16 brut : les deux formats restent acceptés.
+    let udp_state = Arc::clone(&state);
+    let udp_thread = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        // 120 ms à 48 kHz : large pour n'importe quelle trame Opus acceptée.
+        let mut decode_buf = vec![0i16; 5_760];
+        // Les séquences et l'état Opus sont isolés par pair UDP : deux sources
+        // ne se font plus rejeter mutuellement leurs paquets.
+        let mut last_seq_by_source: HashMap<SocketAddr, u32> = HashMap::new();
+        let mut decoders: HashMap<SocketAddr, Decoder> = HashMap::new();
+        let mut last_audio_seen: HashMap<SocketAddr, Instant> = HashMap::new();
+        let mut last_alarm_command_by_ip: HashMap<IpAddr, u64> = HashMap::new();
+        while udp_state.running.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buf) {
+                Ok((len, src)) => {
+                    if let Some(pkt) = decode_packet(&buf[..len]) {
+                        udp_state.rx_packets.fetch_add(1, Ordering::Relaxed);
+                        if matches!(&pkt, Packet::Audio { .. } | Packet::OpusAudio { .. }) {
+                            let now = Instant::now();
+                            last_audio_seen.retain(|_, seen| {
+                                now.duration_since(*seen) < Duration::from_secs(60)
+                            });
+                            last_seq_by_source
+                                .retain(|source, _| last_audio_seen.contains_key(source));
+                            decoders.retain(|source, _| last_audio_seen.contains_key(source));
+                            if !last_audio_seen.contains_key(&src) && last_audio_seen.len() >= 32 {
+                                if let Some(oldest) = last_audio_seen
+                                    .iter()
+                                    .min_by_key(|(_, seen)| **seen)
+                                    .map(|(source, _)| *source)
+                                {
+                                    last_audio_seen.remove(&oldest);
+                                    last_seq_by_source.remove(&oldest);
+                                    decoders.remove(&oldest);
+                                }
+                            }
+                            last_audio_seen.insert(src, now);
+                        }
+                        match pkt {
+                            Packet::Audio {
+                                seq,
+                                sample_rate,
+                                samples,
+                            } => {
+                                let last_seq = last_seq_by_source.get(&src).copied();
+                                let fresh = last_seq.is_none_or(|prev| {
+                                    (seq == 0 && prev != 0) || is_newer_sequence(seq, prev)
+                                });
+                                if !fresh {
+                                    continue;
+                                }
+                                last_seq_by_source.insert(src, seq);
+                                if (8_000..=96_000).contains(&sample_rate) {
+                                    udp_state.input_rate.store(sample_rate, Ordering::Relaxed);
+                                }
+                                // Le fil de lecture gère lui-même la gigue
+                                // (pré-tampon + écrêtage au-delà de 80 ms).
+                                let written = prod.push_slice(&samples);
+                                udp_state.rx_buffer_dropped.fetch_add(
+                                    samples.len().saturating_sub(written) as u64,
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            Packet::OpusAudio {
+                                seq,
+                                sample_rate,
+                                payload,
+                            } => {
+                                let last_seq = last_seq_by_source.get(&src).copied();
+                                let fresh = last_seq.is_none_or(|prev| {
+                                    (seq == 0 && prev != 0) || is_newer_sequence(seq, prev)
+                                });
+                                if !fresh {
+                                    continue;
+                                }
+                                if !decoders.contains_key(&src) {
+                                    if let Ok(new_decoder) =
+                                        Decoder::new(OpusRate::Hz16000, OpusChannels::Mono)
+                                    {
+                                        decoders.insert(src, new_decoder);
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                let Some(decoder) = decoders.get_mut(&src) else {
+                                    continue;
+                                };
+                                // `seq == 0` : l'émetteur a redémarré. Le décodeur
+                                // repart d'un état propre et aucun trou n'est comblé.
+                                let restarted = seq == 0 && last_seq.is_some_and(|prev| prev != 0);
+                                if restarted {
+                                    let _ = decoder.reset_state();
+                                }
+                                // Trou de gigue : le codec comble les trames
+                                // manquantes (PLC) au lieu de laisser un blanc.
+                                if let Some(prev) = last_seq.filter(|_| !restarted) {
+                                    let gap = seq.wrapping_sub(prev);
+                                    for _ in 1..gap.min(4) {
+                                        if let Ok(n) = decoder.decode(
+                                            None::<&[u8]>,
+                                            &mut decode_buf[..],
+                                            false,
+                                        ) {
+                                            let written = prod.push_slice(&decode_buf[..n]);
+                                            udp_state.rx_buffer_dropped.fetch_add(
+                                                n.saturating_sub(written) as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                        }
+                                    }
+                                }
+                                last_seq_by_source.insert(src, seq);
+                                if (8_000..=96_000).contains(&sample_rate) {
+                                    udp_state.input_rate.store(sample_rate, Ordering::Relaxed);
+                                }
+                                if let Ok(n) = decoder.decode(
+                                    Some(payload.as_slice()),
+                                    &mut decode_buf[..],
+                                    false,
+                                ) {
+                                    let written = prod.push_slice(&decode_buf[..n]);
+                                    udp_state.rx_buffer_dropped.fetch_add(
+                                        n.saturating_sub(written) as u64,
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                            }
+                            Packet::Alarm { .. } => {
+                                // Les commandes historiques non signées ne
+                                // peuvent plus modifier l'état de l'alarme.
+                            }
+                            Packet::AuthenticatedAlarm {
+                                active,
+                                command_id,
+                                tag,
+                            } => {
+                                if alarm_key.as_bytes().len() < 16
+                                    || !verify_authenticated_alarm(
+                                        active,
+                                        command_id,
+                                        &tag,
+                                        alarm_key.as_bytes(),
+                                    )
+                                {
+                                    continue;
+                                }
+                                // Fenêtre de validité anti-rejeu ; les deux
+                                // appareils doivent avoir une horloge réglée.
+                                let now = now_millis();
+                                let tolerance_ms = 5 * 60 * 1000;
+                                if command_id.abs_diff(now) > tolerance_ms {
+                                    continue;
+                                }
+                                let source_ip = src.ip();
+                                if last_alarm_command_by_ip
+                                    .get(&source_ip)
+                                    .is_some_and(|previous| command_id <= *previous)
+                                {
+                                    continue;
+                                }
+                                last_alarm_command_by_ip.insert(source_ip, command_id);
+                                let prev = udp_state.alarm_active.swap(active, Ordering::Relaxed);
+                                if prev != active {
+                                    on_alarm_changed(active);
+                                }
+                            }
+                            Packet::Ping { timestamp_ms } => {
+                                let pong = encode_packet(&Packet::Pong { timestamp_ms });
+                                let _ = socket.send_to(&pong, src);
+                            }
+                            Packet::Pong { .. } => {}
+                        }
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    eprintln!("Erreur réception UDP: {e}");
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    });
+
+    Ok(ReceiverHandle {
+        state,
+        _stream: stream,
+        udp_thread: Some(udp_thread),
+    })
+}
