@@ -81,8 +81,8 @@ pub struct DiscoveryHandle {
 }
 
 impl DiscoveryHandle {
-    pub fn start(audio_port: u16) -> io::Result<Self> {
-        let socket = discovery_socket()?;
+    pub fn start(audio_port: u16, discovery_port: u16) -> io::Result<Self> {
+        let socket = discovery_socket(discovery_port)?;
         let state = Arc::new(DiscoveryState {
             running: AtomicBool::new(true),
             emitter_running: AtomicBool::new(false),
@@ -94,7 +94,7 @@ impl DiscoveryHandle {
         let instance_id = unique_instance_id();
         let worker = thread::Builder::new()
             .name("mic-wifi-discovery".into())
-            .spawn(move || discovery_loop(socket, worker_state, instance_id))?;
+            .spawn(move || discovery_loop(socket, worker_state, instance_id, discovery_port))?;
         Ok(Self {
             state,
             worker: Some(worker),
@@ -111,11 +111,11 @@ impl Drop for DiscoveryHandle {
     }
 }
 
-fn discovery_socket() -> io::Result<UdpSocket> {
+fn discovery_socket(discovery_port: u16) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     socket.set_broadcast(true)?;
-    socket.bind(&SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)).into())?;
+    socket.bind(&SocketAddr::from(([0, 0, 0, 0], discovery_port)).into())?;
     socket.set_read_timeout(Some(RECEIVE_TIMEOUT))?;
     Ok(socket.into())
 }
@@ -154,14 +154,22 @@ fn decode_announcement(packet: &[u8]) -> Option<(u8, u16, u64)> {
     Some((roles, audio_port, instance_id))
 }
 
-fn discovery_loop(socket: UdpSocket, state: Arc<DiscoveryState>, instance_id: u64) {
-    let broadcast = SocketAddr::from((Ipv4Addr::BROADCAST, DISCOVERY_PORT));
+fn discovery_loop(
+    socket: UdpSocket,
+    state: Arc<DiscoveryState>,
+    instance_id: u64,
+    discovery_port: u16,
+) {
+    let broadcast = SocketAddr::from((Ipv4Addr::BROADCAST, discovery_port));
     let mut next_announcement = Instant::now();
     let mut buffer = [0_u8; 64];
 
     while state.running.load(Ordering::Relaxed) {
         if Instant::now() >= next_announcement {
-            let port = state.audio_port.load(Ordering::Relaxed).min(u16::MAX as u32) as u16;
+            let port = state
+                .audio_port
+                .load(Ordering::Relaxed)
+                .min(u16::MAX as u32) as u16;
             let packet = encode_announcement(instance_id, state.role_flags(), port);
             let _ = socket.send_to(&packet, broadcast);
             next_announcement = Instant::now() + ANNOUNCE_EVERY;
@@ -169,8 +177,7 @@ fn discovery_loop(socket: UdpSocket, state: Arc<DiscoveryState>, instance_id: u6
 
         match socket.recv_from(&mut buffer) {
             Ok((len, SocketAddr::V4(source))) => {
-                let Some((roles, audio_port, peer_id)) = decode_announcement(&buffer[..len])
-                else {
+                let Some((roles, audio_port, peer_id)) = decode_announcement(&buffer[..len]) else {
                     continue;
                 };
                 if peer_id == instance_id {

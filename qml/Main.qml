@@ -72,7 +72,15 @@ ApplicationWindow {
     // Fermer la fenêtre la masque tant qu'une zone de notification permet de
     // la rouvrir. Sans elle (téléphone, GNOME…), la fermer quitte vraiment :
     // sinon l'application resterait active, introuvable et sans moyen d'arrêt.
-    Component.onCompleted: Qt.quitOnLastWindowClosed = !tray.available
+    Component.onCompleted: {
+        Qt.quitOnLastWindowClosed = !tray.available
+        Qt.callLater(function () {
+            if (ctrl.auto_start_receiver)
+                ctrl.toggle_receiver()
+            if (ctrl.auto_start_emitter)
+                ctrl.toggle_emitter()
+        })
+    }
 
     Platform.SystemTrayIcon {
         id: tray

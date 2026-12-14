@@ -2,8 +2,8 @@ use audiopus::coder::{Decoder, GenericCtl};
 use audiopus::{Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::HeapRb;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -16,12 +16,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
-    BandFilter, TAU, build_stream_with_fallback, now_millis, preferred_output_config, soft_clip,
-    stream_error_handler,
+    build_stream_with_fallback, now_millis, preferred_output_config, soft_clip,
+    stream_error_handler, BandFilter, TAU,
 };
 use crate::protocol::{
-    AUDIO_SAMPLE_RATE, Packet, decode_packet, encode_packet, is_newer_sequence,
-    verify_authenticated_alarm,
+    decode_packet, encode_packet, is_newer_sequence, verify_authenticated_alarm, Packet,
+    AUDIO_SAMPLE_RATE,
 };
 
 /// Opus 48 kHz packets are reduced to the receiver's internal 16 kHz voice
@@ -54,6 +54,12 @@ enum LatencyLogRecord {
         prebuffer_samples: u32,
         audio_samples_dropped: u64,
         rx_level: f32,
+    },
+    Event {
+        time_us: u64,
+        name: &'static str,
+        source: Option<SocketAddr>,
+        value: u64,
     },
 }
 
@@ -194,6 +200,15 @@ impl LatencyLogger {
         });
     }
 
+    fn record_event(&self, name: &'static str, source: Option<SocketAddr>, value: u64) {
+        self.record(LatencyLogRecord::Event {
+            time_us: monotonic_micros(),
+            name,
+            source,
+            value,
+        });
+    }
+
     fn record(&self, record: LatencyLogRecord) {
         if !self.active.load(Ordering::Acquire) {
             return;
@@ -235,9 +250,12 @@ fn latency_log_writer(receiver: mpsc::Receiver<LatencyLogCommand>) {
                     .and_then(|mut file| {
                         writeln!(
                             file,
-                            "event,time_us,source,sequence,codec_rate,packet_bytes,output_frames,buffered_samples,prebuffer_samples,audio_samples_dropped,rx_level,log_records_dropped"
+                            "event,time_us,source,sequence,codec_rate,packet_bytes,output_frames,buffered_samples,prebuffer_samples,audio_samples_dropped,rx_level,log_records_dropped,detail_value"
                         )?;
-                        writeln!(file, "start,{},,,,,,,,,,", monotonic_micros())?;
+                        let mut columns = vec![String::new(); 13];
+                        columns[0] = "start".into();
+                        columns[1] = monotonic_micros().to_string();
+                        writeln!(file, "{}", columns.join(","))?;
                         writer = Some(file);
                         Ok(())
                     })
@@ -254,7 +272,7 @@ fn latency_log_writer(receiver: mpsc::Receiver<LatencyLogCommand>) {
                 reply,
             } => {
                 if let Some(mut file) = writer.take() {
-                    let mut columns = vec![String::new(); 12];
+                    let mut columns = vec![String::new(); 13];
                     columns[0] = "stop".into();
                     columns[1] = monotonic_micros().to_string();
                     columns[11] = dropped_records.to_string();
@@ -283,7 +301,7 @@ fn write_latency_record(writer: &mut BufWriter<File>, record: LatencyLogRecord) 
             audio_samples_dropped,
         } => writeln!(
             writer,
-            "packet,{time_us},{source},{sequence},{codec_rate},{packet_bytes},,{buffered_samples},{prebuffer_samples},{audio_samples_dropped},,"
+            "packet,{time_us},{source},{sequence},{codec_rate},{packet_bytes},,{buffered_samples},{prebuffer_samples},{audio_samples_dropped},,,"
         ),
         LatencyLogRecord::Render {
             time_us,
@@ -294,8 +312,21 @@ fn write_latency_record(writer: &mut BufWriter<File>, record: LatencyLogRecord) 
             rx_level,
         } => writeln!(
             writer,
-            "render,{time_us},,,,,{output_frames},{buffered_samples},{prebuffer_samples},{audio_samples_dropped},{rx_level:.6},"
+            "render,{time_us},,,,,{output_frames},{buffered_samples},{prebuffer_samples},{audio_samples_dropped},{rx_level:.6},,"
         ),
+        LatencyLogRecord::Event {
+            time_us,
+            name,
+            source,
+            value,
+        } => {
+            let mut columns = vec![String::new(); 13];
+            columns[0] = name.into();
+            columns[1] = time_us.to_string();
+            columns[2] = source.map(|addr| addr.to_string()).unwrap_or_default();
+            columns[12] = value.to_string();
+            writeln!(writer, "{}", columns.join(","))
+        }
     }
 }
 
@@ -612,6 +643,7 @@ where
     let mut underruns = UnderrunTracker::default();
     let mut last_decay = Instant::now();
     let mut buffer_started = false;
+    let mut output_was_active: Option<bool> = None;
 
     let fill_mono = move |out_len: usize, out_mono: &mut Vec<f32>| {
         out_mono.clear();
@@ -673,6 +705,7 @@ where
             out_state
                 .rx_buffer_dropped
                 .fetch_add(dropped, Ordering::Relaxed);
+            render_logger.record_event("audio_buffer_trimmed", None, dropped);
         }
         if buffer_started && cons.occupied_len() == 0 {
             // Tampon vide : on ré-arme. On ne sait pas encore s'il s'agit de
@@ -680,11 +713,13 @@ where
             // élargie que si les paquets reprennent tout de suite.
             buffer_started = false;
             underruns.buffer_emptied(now);
+            render_logger.record_event("audio_buffer_underrun", None, occupied as u64);
         } else if !buffer_started && cons.occupied_len() > 0 && underruns.samples_available(now) {
             // Reprise rapide : vraie sous-urne, on élargit la réserve (5 ms).
             prebuffer_target =
                 (prebuffer_target + VOICE_PREBUFFER_STEP).min(VOICE_MAX_PREBUFFER_SAMPLES);
             last_underrun = Some(now);
+            render_logger.record_event("audio_buffer_recovered", None, cons.occupied_len() as u64);
         } else if now.duration_since(last_decay) >= Duration::from_secs(5) {
             // 5 s sans sous-urne : on redescend vers la réserve choisie.
             last_decay = now;
@@ -747,6 +782,19 @@ where
         } else {
             (sum_sq / out_len as f64).sqrt() as f32
         };
+        let output_active = rms > 0.001;
+        if output_was_active != Some(output_active) {
+            render_logger.record_event(
+                if output_active {
+                    "audio_output_active"
+                } else {
+                    "audio_output_silent"
+                },
+                None,
+                (rms * 1_000_000.0) as u64,
+            );
+            output_was_active = Some(output_active);
+        }
         out_state
             .rx_level_bits
             .store((rms * 2.2).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
@@ -855,10 +903,22 @@ where
         let mut voice_samples = Vec::with_capacity(240);
         let mut last_audio_seen: HashMap<SocketAddr, Instant> = HashMap::new();
         let mut last_alarm_command_by_ip: HashMap<IpAddr, u64> = HashMap::new();
+        let mut invalid_datagrams = 0_u64;
         while udp_state.running.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buf) {
                 Ok((len, src)) => {
-                    if let Some(pkt) = decode_packet(&buf[..len]) {
+                    let decoded = decode_packet(&buf[..len]);
+                    if decoded.is_none() {
+                        invalid_datagrams = invalid_datagrams.saturating_add(1);
+                        if invalid_datagrams == 1 || invalid_datagrams.is_power_of_two() {
+                            packet_logger.record_event(
+                                "invalid_datagram",
+                                Some(src),
+                                invalid_datagrams,
+                            );
+                        }
+                    }
+                    if let Some(pkt) = decoded {
                         udp_state.rx_packets.fetch_add(1, Ordering::Relaxed);
                         match &pkt {
                             Packet::Audio {
@@ -913,6 +973,11 @@ where
                                     (seq == 0 && prev != 0) || is_newer_sequence(seq, prev)
                                 });
                                 if !fresh {
+                                    packet_logger.record_event(
+                                        "audio_packet_reordered",
+                                        Some(src),
+                                        u64::from(seq),
+                                    );
                                     continue;
                                 }
                                 last_seq_by_source.insert(src, seq);
@@ -922,10 +987,17 @@ where
                                 // Le fil de lecture gère lui-même la gigue
                                 // (pré-tampon + écrêtage au-delà de 80 ms).
                                 let written = prod.push_slice(&samples);
-                                udp_state.rx_buffer_dropped.fetch_add(
-                                    samples.len().saturating_sub(written) as u64,
-                                    Ordering::Relaxed,
-                                );
+                                let dropped = samples.len().saturating_sub(written);
+                                udp_state
+                                    .rx_buffer_dropped
+                                    .fetch_add(dropped as u64, Ordering::Relaxed);
+                                if dropped > 0 {
+                                    packet_logger.record_event(
+                                        "audio_buffer_overflow",
+                                        Some(src),
+                                        dropped as u64,
+                                    );
+                                }
                             }
                             Packet::OpusAudio {
                                 seq,
@@ -937,12 +1009,24 @@ where
                                     (seq == 0 && prev != 0) || is_newer_sequence(seq, prev)
                                 });
                                 if !fresh {
+                                    packet_logger.record_event(
+                                        "audio_packet_reordered",
+                                        Some(src),
+                                        u64::from(seq),
+                                    );
                                     continue;
                                 }
                                 let opus_rate = match sample_rate {
                                     16_000 => OpusRate::Hz16000,
                                     48_000 => OpusRate::Hz48000,
-                                    _ => continue,
+                                    _ => {
+                                        packet_logger.record_event(
+                                            "unsupported_opus_rate",
+                                            Some(src),
+                                            u64::from(sample_rate),
+                                        );
+                                        continue;
+                                    }
                                 };
                                 if decoders
                                     .get(&src)
@@ -951,6 +1035,11 @@ where
                                     let Ok(new_decoder) =
                                         Decoder::new(opus_rate, OpusChannels::Mono)
                                     else {
+                                        packet_logger.record_event(
+                                            "opus_decoder_init_error",
+                                            Some(src),
+                                            u64::from(seq),
+                                        );
                                         continue;
                                     };
                                     decoders.insert(src, (new_decoder, sample_rate));
@@ -991,21 +1080,35 @@ where
                                 udp_state
                                     .input_rate
                                     .store(AUDIO_SAMPLE_RATE, Ordering::Relaxed);
-                                if let Ok(n) = decoder.decode(
+                                match decoder.decode(
                                     Some(payload.as_slice()),
                                     &mut decode_buf[..],
                                     false,
                                 ) {
-                                    opus_samples_to_voice_rate(
-                                        &decode_buf[..n],
-                                        sample_rate,
-                                        &mut voice_samples,
-                                    );
-                                    let written = prod.push_slice(&voice_samples);
-                                    udp_state.rx_buffer_dropped.fetch_add(
-                                        voice_samples.len().saturating_sub(written) as u64,
-                                        Ordering::Relaxed,
-                                    );
+                                    Ok(n) => {
+                                        opus_samples_to_voice_rate(
+                                            &decode_buf[..n],
+                                            sample_rate,
+                                            &mut voice_samples,
+                                        );
+                                        let written = prod.push_slice(&voice_samples);
+                                        let dropped = voice_samples.len().saturating_sub(written);
+                                        udp_state
+                                            .rx_buffer_dropped
+                                            .fetch_add(dropped as u64, Ordering::Relaxed);
+                                        if dropped > 0 {
+                                            packet_logger.record_event(
+                                                "audio_buffer_overflow",
+                                                Some(src),
+                                                dropped as u64,
+                                            );
+                                        }
+                                    }
+                                    Err(_) => packet_logger.record_event(
+                                        "opus_decode_error",
+                                        Some(src),
+                                        u64::from(seq),
+                                    ),
                                 }
                             }
                             Packet::Alarm { .. } => {
@@ -1068,6 +1171,7 @@ where
 
     let debug_thread = if let Some(socket) = debug_socket {
         let debug_state = Arc::clone(&state);
+        let debug_logger = Arc::clone(&state.latency_logger);
         match thread::Builder::new()
             .name("mic-wifi-debug-port".into())
             .spawn(move || {
@@ -1078,8 +1182,24 @@ where
                             if let Some(Packet::Ping { timestamp_ms }) =
                                 decode_packet(&buffer[..len])
                             {
+                                debug_logger.record_event(
+                                    "diagnostic_ping_received",
+                                    Some(source),
+                                    timestamp_ms,
+                                );
                                 let response = encode_packet(&Packet::Pong { timestamp_ms });
-                                let _ = socket.send_to(&response, source);
+                                match socket.send_to(&response, source) {
+                                    Ok(sent) => debug_logger.record_event(
+                                        "diagnostic_pong_sent",
+                                        Some(source),
+                                        sent as u64,
+                                    ),
+                                    Err(_) => debug_logger.record_event(
+                                        "diagnostic_pong_send_error",
+                                        Some(source),
+                                        0,
+                                    ),
+                                }
                             }
                         }
                         Err(error)

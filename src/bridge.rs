@@ -14,6 +14,8 @@ pub mod qobject {
         #[qproperty(QString, alarm_key)]
         #[qproperty(i32, udp_port)]
         #[qproperty(i32, debug_udp_port)]
+        #[qproperty(bool, auto_start_emitter)]
+        #[qproperty(bool, auto_start_receiver)]
         #[qproperty(bool, emitter_running)]
         #[qproperty(bool, receiver_running)]
         #[qproperty(bool, push_to_talk_mode)]
@@ -120,16 +122,16 @@ pub mod qobject {
 }
 
 use crate::audio::{
-    EmitterHandle, ReceiverHandle, list_input_devices, now_millis, ping_target,
-    send_authenticated_alarm, start_emitter, start_receiver_with_debug_port,
+    list_input_devices, now_millis, ping_target, send_authenticated_alarm, start_emitter,
+    start_receiver_with_debug_port, EmitterHandle, ReceiverHandle,
 };
 use crate::discovery::DiscoveryHandle;
-use crate::protocol::{DEFAULT_DEBUG_UDP_PORT, DEFAULT_UDP_PORT, detect_local_ip, format_target};
+use crate::protocol::{detect_local_ip, format_target};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -175,6 +177,8 @@ pub struct WirelessMicControllerRust {
     alarm_key: QString,
     udp_port: i32,
     debug_udp_port: i32,
+    auto_start_emitter: bool,
+    auto_start_receiver: bool,
     emitter_running: bool,
     receiver_running: bool,
     push_to_talk_mode: bool,
@@ -244,23 +248,30 @@ impl Default for WirelessMicControllerRust {
         let theme = crate::theme::load();
 
         let ip = detect_local_ip();
-        let discovery = match DiscoveryHandle::start(DEFAULT_UDP_PORT) {
-            Ok(discovery) => Some(discovery),
-            Err(error) => {
-                eprintln!("Découverte réseau indisponible : {error}");
-                None
+        let options = crate::cli::current();
+        let discovery = if options.discovery_enabled {
+            match DiscoveryHandle::start(options.audio_port, options.discovery_port) {
+                Ok(discovery) => Some(discovery),
+                Err(error) => {
+                    eprintln!("Découverte réseau indisponible : {error}");
+                    None
+                }
             }
+        } else {
+            None
         };
         Self {
             local_ip: QString::from(&ip),
-            target_ip: QString::from("127.0.0.1"),
+            target_ip: QString::from(&options.target),
             discovered_peers: QString::from(""),
             alarm_key: QString::from(""),
-            udp_port: i32::from(DEFAULT_UDP_PORT),
-            debug_udp_port: i32::from(DEFAULT_DEBUG_UDP_PORT),
+            udp_port: i32::from(options.audio_port),
+            debug_udp_port: i32::from(options.debug_port),
+            auto_start_emitter: options.start_emitter,
+            auto_start_receiver: options.start_receiver,
             emitter_running: false,
             receiver_running: false,
-            push_to_talk_mode: true,
+            push_to_talk_mode: !options.continuous,
             ptt_pressed: false,
             mic_level: 0.0,
             rx_level: 0.0,
