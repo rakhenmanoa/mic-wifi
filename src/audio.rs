@@ -32,6 +32,8 @@ const OPUS_APPLICATION: Application = Application::LowDelay;
 /// Opus frame size: one packet per 5 ms of voice, so compression does not add
 /// packetisation delay on top of the 5 ms transport interval.
 const OPUS_FRAME_SAMPLES: usize = MAX_AUDIO_SAMPLES_PER_PACKET;
+const OPUS_FRAME_SAMPLES_48KHZ: usize = OPUS_FRAME_SAMPLES * 3;
+const OPUS_MAX_FRAME_SAMPLES: usize = OPUS_FRAME_SAMPLES_48KHZ;
 /// 32 kbps is plenty for a 16 kHz mono voice stream (~10× smaller than the raw
 /// PCM16 it replaces), which cuts Wi-Fi airtime and therefore jitter.
 const OPUS_BITRATE_BPS: i32 = 32_000;
@@ -400,6 +402,7 @@ pub fn start_emitter(
     initial_transmitting: bool,
     initial_gain: f32,
     suppress_feedback: bool,
+    opus_48khz: bool,
     threaded_encoder: bool,
     device_name: Option<&str>,
 ) -> Result<EmitterHandle, String> {
@@ -438,7 +441,18 @@ pub fn start_emitter(
     let state_cb = Arc::clone(&state);
     let mut seq: u32 = 0;
     let mut phase: f64 = 0.0;
-    let mut pending_samples: Vec<i16> = Vec::with_capacity(MAX_AUDIO_SAMPLES_PER_PACKET * 2);
+    let opus_sample_rate = if opus_48khz { 48_000 } else { AUDIO_SAMPLE_RATE };
+    let opus_rate = if opus_48khz {
+        OpusRate::Hz48000
+    } else {
+        OpusRate::Hz16000
+    };
+    let frame_samples = if opus_48khz {
+        OPUS_FRAME_SAMPLES_48KHZ
+    } else {
+        OPUS_FRAME_SAMPLES
+    };
+    let mut pending_samples: Vec<i16> = Vec::with_capacity(OPUS_MAX_FRAME_SAMPLES * 2);
     let mut udp_buf: Vec<u8> = Vec::with_capacity(1024);
     // Nettoyage du signal capté : coupe-bas pour retirer le rumble sous la
     // voix, puis anti-repliement avant la décimation vers 16 kHz (sans lui,
@@ -458,7 +472,8 @@ pub fn start_emitter(
     // real-time CPAL callback. A full queue drops one frame instead of
     // blocking microphone capture or accumulating latency.
     let (threaded_sender, encoder_thread) = if threaded_encoder {
-        let (sender, receiver) = mpsc::sync_channel::<(u32, [i16; OPUS_FRAME_SAMPLES])>(4);
+        let (sender, receiver) =
+            mpsc::sync_channel::<(u32, [i16; OPUS_MAX_FRAME_SAMPLES])>(4);
         let worker_socket = socket
             .try_clone()
             .map_err(|e| format!("Impossible de dupliquer le socket UDP: {e}"))?;
@@ -467,7 +482,7 @@ pub fn start_emitter(
             .name("mic-opus-encoder".into())
             .spawn(move || {
                 let Ok(mut encoder) = Encoder::new(
-                    OpusRate::Hz16000,
+                    opus_rate,
                     OpusChannels::Mono,
                     OPUS_APPLICATION,
                 ) else {
@@ -489,12 +504,12 @@ pub fn start_emitter(
                     if !worker_state.running.load(Ordering::Relaxed) {
                         break;
                     }
-                    let Ok(len) = encoder.encode(&frame, &mut encoded) else {
+                    let Ok(len) = encoder.encode(&frame[..frame_samples], &mut encoded) else {
                         continue;
                     };
                     encode_opus_into(
                         frame_seq,
-                        AUDIO_SAMPLE_RATE,
+                        opus_sample_rate,
                         &encoded[..len],
                         &mut datagram,
                     );
@@ -513,7 +528,7 @@ pub fn start_emitter(
     // dix fois moins d'airtime Wi-Fi, donc moins de gigue, avec trames de
     // 5 ms pour ne rien ajouter à la latence de paquétisation. La FEC et
     // l'estimation de pertes rendent les coupures isolées quasi inaudibles.
-    let mut encoder = Encoder::new(OpusRate::Hz16000, OpusChannels::Mono, OPUS_APPLICATION)
+    let mut encoder = Encoder::new(opus_rate, OpusChannels::Mono, OPUS_APPLICATION)
         .map_err(|e| format!("Initialisation du codec Opus impossible: {e}"))?;
     encoder
         .set_bitrate(Bitrate::BitsPerSecond(OPUS_BITRATE_BPS))
@@ -567,8 +582,8 @@ pub fn start_emitter(
             return;
         }
 
-        // Resample from device rate to 16 kHz mono and convert to i16.
-        let step = in_rate as f64 / AUDIO_SAMPLE_RATE as f64;
+        // Resample to the selected Opus input rate and convert to i16 mono.
+        let step = in_rate as f64 / opus_sample_rate as f64;
         while (phase as usize) < filtered.len() {
             let idx = phase as usize;
             let frac = (phase - idx as f64) as f32;
@@ -589,30 +604,30 @@ pub fn start_emitter(
 
         // Encodage direct depuis le tampon : tampons réutilisés, donc aucune
         // allocation par paquet dans le callback temps réel.
-        while pending_samples.len() >= OPUS_FRAME_SAMPLES {
+        while pending_samples.len() >= frame_samples {
             if let Some(sender) = &threaded_sender {
-                let mut frame = [0_i16; OPUS_FRAME_SAMPLES];
-                frame.copy_from_slice(&pending_samples[..OPUS_FRAME_SAMPLES]);
+                let mut frame = [0_i16; OPUS_MAX_FRAME_SAMPLES];
+                frame[..frame_samples].copy_from_slice(&pending_samples[..frame_samples]);
                 let frame_seq = seq;
                 seq = seq.wrapping_add(1);
                 let _ = match sender.try_send((frame_seq, frame)) {
                     Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => (),
                 };
-                pending_samples.drain(..OPUS_FRAME_SAMPLES);
+                pending_samples.drain(..frame_samples);
                 continue;
             }
-            let Ok(len) = encoder.encode(&pending_samples[..OPUS_FRAME_SAMPLES], &mut opus_packet)
+            let Ok(len) = encoder.encode(&pending_samples[..frame_samples], &mut opus_packet)
             else {
                 // Refus du codec (trame invalide) : on jette la trame pour
                 // éviter de bloquer le flux.
-                pending_samples.drain(..OPUS_FRAME_SAMPLES);
+                pending_samples.drain(..frame_samples);
                 continue;
             };
-            encode_opus_into(seq, AUDIO_SAMPLE_RATE, &opus_packet[..len], &mut udp_buf);
+            encode_opus_into(seq, opus_sample_rate, &opus_packet[..len], &mut udp_buf);
             if socket.send_to(&udp_buf, target_addr).is_ok() {
                 state_cb.tx_packets.fetch_add(1, Ordering::Relaxed);
             }
-            pending_samples.drain(..OPUS_FRAME_SAMPLES);
+            pending_samples.drain(..frame_samples);
             seq = seq.wrapping_add(1);
         }
     };

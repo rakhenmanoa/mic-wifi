@@ -19,8 +19,7 @@ const TYPE_OPUS: u8 = 5;
 const TYPE_AUTH_ALARM: u8 = 6;
 const AUTH_TAG_BYTES: usize = 32;
 
-/// Payload size of one 5 ms Opus frame at 16 kHz (80 samples) in the worst
-/// case we accept: ~32 kbps CBR plus room for the encoder's transient bursts.
+/// Maximum Opus payload accepted for a 5 ms frame at 16 kHz or 48 kHz.
 const MAX_OPUS_PAYLOAD: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +29,8 @@ pub enum Packet {
         sample_rate: u32,
         samples: Vec<i16>,
     },
-    /// Voix compressée en Opus (16 kHz mono). `sample_rate` reste la fréquence
-    /// annoncée pour que le récepteur sache dans quel format ressortir le flux.
+    /// Voix compressée en Opus (16 ou 48 kHz mono). `sample_rate` annonce le
+    /// débit d'entrée de l'encodeur afin que le récepteur choisisse son décodeur.
     OpusAudio {
         seq: u32,
         sample_rate: u32,

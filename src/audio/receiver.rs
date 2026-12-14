@@ -22,6 +22,17 @@ use crate::protocol::{
     AUDIO_SAMPLE_RATE,
 };
 
+/// Opus 48 kHz packets are reduced to the receiver's internal 16 kHz voice
+/// buffer. The emitter already band-limits the signal below 7.2 kHz.
+fn opus_samples_to_voice_rate(samples: &[i16], sample_rate: u32, output: &mut Vec<i16>) {
+    output.clear();
+    match sample_rate {
+        16_000 => output.extend_from_slice(samples),
+        48_000 => output.extend(samples.iter().step_by(3).copied()),
+        _ => {}
+    }
+}
+
 /// Jitter-buffer targets for the voice path on the receiver (samples at 16 kHz).
 /// PREBUFFER (5 à 80 ms, réglable dans l'UI) : réserve minimale avant de
 ///                    (re)prendre la lecture. Elle est alignée sur un paquet
@@ -479,7 +490,8 @@ where
         // Les séquences et l'état Opus sont isolés par pair UDP : deux sources
         // ne se font plus rejeter mutuellement leurs paquets.
         let mut last_seq_by_source: HashMap<SocketAddr, u32> = HashMap::new();
-        let mut decoders: HashMap<SocketAddr, Decoder> = HashMap::new();
+        let mut decoders: HashMap<SocketAddr, (Decoder, u32)> = HashMap::new();
+        let mut voice_samples = Vec::with_capacity(240);
         let mut last_audio_seen: HashMap<SocketAddr, Instant> = HashMap::new();
         let mut last_alarm_command_by_ip: HashMap<IpAddr, u64> = HashMap::new();
         while udp_state.running.load(Ordering::Relaxed) {
@@ -545,16 +557,23 @@ where
                                 if !fresh {
                                     continue;
                                 }
-                                if !decoders.contains_key(&src) {
-                                    if let Ok(new_decoder) =
-                                        Decoder::new(OpusRate::Hz16000, OpusChannels::Mono)
-                                    {
-                                        decoders.insert(src, new_decoder);
-                                    } else {
+                                let opus_rate = match sample_rate {
+                                    16_000 => OpusRate::Hz16000,
+                                    48_000 => OpusRate::Hz48000,
+                                    _ => continue,
+                                };
+                                if decoders
+                                    .get(&src)
+                                    .is_none_or(|(_, rate)| *rate != sample_rate)
+                                {
+                                    let Ok(new_decoder) =
+                                        Decoder::new(opus_rate, OpusChannels::Mono)
+                                    else {
                                         continue;
-                                    }
+                                    };
+                                    decoders.insert(src, (new_decoder, sample_rate));
                                 }
-                                let Some(decoder) = decoders.get_mut(&src) else {
+                                let Some((decoder, _)) = decoders.get_mut(&src) else {
                                     continue;
                                 };
                                 // `seq == 0` : l'émetteur a redémarré. Le décodeur
@@ -573,26 +592,36 @@ where
                                             &mut decode_buf[..],
                                             false,
                                         ) {
-                                            let written = prod.push_slice(&decode_buf[..n]);
+                                            opus_samples_to_voice_rate(
+                                                &decode_buf[..n],
+                                                sample_rate,
+                                                &mut voice_samples,
+                                            );
+                                            let written = prod.push_slice(&voice_samples);
                                             udp_state.rx_buffer_dropped.fetch_add(
-                                                n.saturating_sub(written) as u64,
+                                                voice_samples.len().saturating_sub(written) as u64,
                                                 Ordering::Relaxed,
                                             );
                                         }
                                     }
                                 }
                                 last_seq_by_source.insert(src, seq);
-                                if (8_000..=96_000).contains(&sample_rate) {
-                                    udp_state.input_rate.store(sample_rate, Ordering::Relaxed);
-                                }
+                                udp_state
+                                    .input_rate
+                                    .store(AUDIO_SAMPLE_RATE, Ordering::Relaxed);
                                 if let Ok(n) = decoder.decode(
                                     Some(payload.as_slice()),
                                     &mut decode_buf[..],
                                     false,
                                 ) {
-                                    let written = prod.push_slice(&decode_buf[..n]);
+                                    opus_samples_to_voice_rate(
+                                        &decode_buf[..n],
+                                        sample_rate,
+                                        &mut voice_samples,
+                                    );
+                                    let written = prod.push_slice(&voice_samples);
                                     udp_state.rx_buffer_dropped.fetch_add(
-                                        n.saturating_sub(written) as u64,
+                                        voice_samples.len().saturating_sub(written) as u64,
                                         Ordering::Relaxed,
                                     );
                                 }

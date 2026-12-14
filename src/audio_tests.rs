@@ -94,6 +94,7 @@ fn measure_packet_cadence_for_mode(threaded_encoder: bool) {
         true,
         1.0,
         true,
+        false,
         threaded_encoder,
         None,
     )

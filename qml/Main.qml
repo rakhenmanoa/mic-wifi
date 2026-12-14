@@ -935,6 +935,15 @@ ApplicationWindow {
                 onToggled: ctrl.set_feedback_suppressor_enabled(checked)
             }
             VCheckBox {
+                checked: ctrl.opus_48khz
+                enabled: !ctrl.emitter_running
+                text: "Opus 48 kHz"
+                ToolTip.visible: hovered
+                ToolTip.delay: 400
+                ToolTip.text: "Encode des trames Opus à 48 kHz; utilisez aussi cette version sur le récepteur."
+                onToggled: ctrl.set_opus_48khz_enabled(checked)
+            }
+            VCheckBox {
                 checked: ctrl.threaded_encoder
                 enabled: !ctrl.emitter_running
                 text: "Encodage multithread"
@@ -945,6 +954,16 @@ ApplicationWindow {
             }
         }
 
+        VCheckBox {
+            visible: tx.touch
+            Layout.fillWidth: true
+            checked: ctrl.opus_48khz
+            enabled: !ctrl.emitter_running
+            text: "Opus 48 kHz"
+            ToolTip.visible: hovered
+            ToolTip.text: "Encode à 48 kHz; utilisez aussi cette version sur le récepteur."
+            onToggled: ctrl.set_opus_48khz_enabled(checked)
+        }
         VCheckBox {
             visible: tx.touch
             Layout.fillWidth: true
