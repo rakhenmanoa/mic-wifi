@@ -373,6 +373,24 @@ ApplicationWindow {
         onAccepted: root.focusKeys()
     }
 
+    component DebugPortField: VField {
+        horizontalAlignment: TextInput.AlignHCenter
+        inputMethodHints: Qt.ImhDigitsOnly
+        text: ctrl.debug_udp_port.toString()
+        enabled: !ctrl.emitter_running && !ctrl.receiver_running
+        validator: IntValidator { bottom: 1024; top: 65535 }
+        onEditingFinished: {
+            const val = parseInt(text)
+            if (!isNaN(val) && val >= 1024 && val <= 65535) {
+                ctrl.debug_udp_port = val
+                text = val.toString()
+            } else {
+                text = ctrl.debug_udp_port.toString()
+            }
+        }
+        onAccepted: root.focusKeys()
+    }
+
     // Case à cocher alignée sur le thème
     component VCheckBox: CheckBox {
         id: cb
@@ -811,6 +829,36 @@ ApplicationWindow {
             }
         }
 
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            visible: !tx.touch
+            Label {
+                text: "Debug UDP"
+                color: theme.textMuted
+                font.pixelSize: 12
+            }
+            DebugPortField {
+                Layout.preferredWidth: 82
+                height: 36
+                font.pixelSize: 13
+            }
+            VButton {
+                variant: "ghost"
+                fontSize: 11
+                implicitHeight: 36
+                text: ctrl.debug_ping_in_flight ? "…" : "Tester"
+                enabled: !ctrl.debug_ping_in_flight
+                onClicked: ctrl.send_debug_ping()
+            }
+            Chip {
+                label: ctrl.debug_ping_in_flight
+                       ? "…"
+                       : (ctrl.debug_ping_ms >= 0 ? ctrl.debug_ping_ms + " ms" : "—")
+                tone: root.pingTone(ctrl.debug_ping_ms)
+            }
+        }
+
         // Bureau : adresse du récepteur et test de latence sur une seule ligne
         RowLayout {
             Layout.fillWidth: true
@@ -1131,6 +1179,26 @@ ApplicationWindow {
         VButton {
             Layout.fillWidth: true
             implicitHeight: rx.touch ? 48 : 40
+            variant: ctrl.latency_test_active ? "danger" : "neutral"
+            text: ctrl.latency_test_active ? "Arrêter le test de latence" : "Enregistrer un test de latence"
+            enabled: ctrl.receiver_running
+            onClicked: ctrl.toggle_latency_test()
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: ctrl.latency_test_path.length > 0
+            wrapMode: Text.WrapAnywhere
+            color: theme.textMuted
+            font.pixelSize: 11
+            text: "Journal récepteur : " + ctrl.latency_test_path
+                  + (ctrl.latency_log_dropped > 0
+                     ? " (" + ctrl.latency_log_dropped + " lignes perdues)" : "")
+        }
+
+        VButton {
+            Layout.fillWidth: true
+            implicitHeight: rx.touch ? 48 : 40
             variant: ctrl.alarm_active ? "danger" : "neutral"
             text: ctrl.alarm_active ? "Couper la sirène locale" : "Tester la sirène locale"
             enabled: ctrl.receiver_running
@@ -1244,6 +1312,48 @@ ApplicationWindow {
                        ? "…"
                        : (ctrl.ping_ms >= 0 ? ctrl.ping_ms + " ms" : "—")
                 tone: root.pingTone(ctrl.ping_ms)
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Label {
+                text: "Port diagnostic UDP"
+                color: theme.textMuted
+                font.pixelSize: 13
+            }
+            DebugPortField {
+                Layout.fillWidth: true
+                height: 46
+                font.pixelSize: 15
+            }
+        }
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: "Même port sur les deux appareils (défaut : 45456). Le test envoie une sonde au récepteur, qui répond sur ce port."
+            color: theme.textMuted
+            font.pixelSize: 12
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 10
+            VButton {
+                Layout.fillWidth: true
+                implicitHeight: 46
+                fontSize: 13
+                variant: "ghost"
+                text: ctrl.debug_ping_in_flight ? "Test du port en cours…" : "Tester le port diagnostic"
+                enabled: !ctrl.debug_ping_in_flight
+                onClicked: ctrl.send_debug_ping()
+            }
+            Chip {
+                implicitHeight: 30
+                label: ctrl.debug_ping_in_flight
+                       ? "…"
+                       : (ctrl.debug_ping_ms >= 0 ? ctrl.debug_ping_ms + " ms" : "—")
+                tone: root.pingTone(ctrl.debug_ping_ms)
             }
         }
 

@@ -13,6 +13,7 @@ pub mod qobject {
         #[qproperty(QString, discovered_peers)]
         #[qproperty(QString, alarm_key)]
         #[qproperty(i32, udp_port)]
+        #[qproperty(i32, debug_udp_port)]
         #[qproperty(bool, emitter_running)]
         #[qproperty(bool, receiver_running)]
         #[qproperty(bool, push_to_talk_mode)]
@@ -23,6 +24,9 @@ pub mod qobject {
         #[qproperty(bool, remote_alarm_sent)]
         #[qproperty(f32, alarm_volume)]
         #[qproperty(i32, receiver_prebuffer_ms)]
+        #[qproperty(bool, latency_test_active)]
+        #[qproperty(QString, latency_test_path)]
+        #[qproperty(i32, latency_log_dropped)]
         #[qproperty(bool, feedback_suppressor)]
         #[qproperty(bool, threaded_encoder)]
         #[qproperty(bool, opus_48khz)]
@@ -35,6 +39,8 @@ pub mod qobject {
         #[qproperty(i32, rx_buffer_dropped)]
         #[qproperty(bool, ping_in_flight)]
         #[qproperty(i32, ping_ms)]
+        #[qproperty(bool, debug_ping_in_flight)]
+        #[qproperty(i32, debug_ping_ms)]
         #[qproperty(QString, theme_page)]
         #[qproperty(QString, theme_card)]
         #[qproperty(QString, theme_field)]
@@ -71,6 +77,9 @@ pub mod qobject {
         fn set_receiver_prebuffer(self: Pin<&mut WirelessMicController>, ms: i32);
 
         #[qinvokable]
+        fn toggle_latency_test(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
         fn set_feedback_suppressor_enabled(self: Pin<&mut WirelessMicController>, enabled: bool);
 
         #[qinvokable]
@@ -98,6 +107,9 @@ pub mod qobject {
         fn send_ping(self: Pin<&mut WirelessMicController>);
 
         #[qinvokable]
+        fn send_debug_ping(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
         fn refresh_discovered_peers(self: Pin<&mut WirelessMicController>);
 
         #[qinvokable]
@@ -108,16 +120,16 @@ pub mod qobject {
 }
 
 use crate::audio::{
-    list_input_devices, now_millis, ping_target, send_authenticated_alarm, start_emitter,
-    start_receiver, EmitterHandle, ReceiverHandle,
+    EmitterHandle, ReceiverHandle, list_input_devices, now_millis, ping_target,
+    send_authenticated_alarm, start_emitter, start_receiver_with_debug_port,
 };
 use crate::discovery::DiscoveryHandle;
-use crate::protocol::{detect_local_ip, format_target, DEFAULT_UDP_PORT};
+use crate::protocol::{DEFAULT_DEBUG_UDP_PORT, DEFAULT_UDP_PORT, detect_local_ip, format_target};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -162,6 +174,7 @@ pub struct WirelessMicControllerRust {
     discovered_peers: QString,
     alarm_key: QString,
     udp_port: i32,
+    debug_udp_port: i32,
     emitter_running: bool,
     receiver_running: bool,
     push_to_talk_mode: bool,
@@ -173,6 +186,9 @@ pub struct WirelessMicControllerRust {
     alarm_volume: f32,
     /// Réserve anti-gigue demandée au récepteur, en millisecondes.
     receiver_prebuffer_ms: i32,
+    latency_test_active: bool,
+    latency_test_path: QString,
+    latency_log_dropped: i32,
     /// Anti-larsen actif sur le micro (coupe les sifflements de réaction).
     feedback_suppressor: bool,
     /// Encodage Opus hors du callback CPAL.
@@ -192,6 +208,8 @@ pub struct WirelessMicControllerRust {
     ping_in_flight: bool,
     /// Dernier aller-retour mesuré en millisecondes, `-1` si inconnu ou échec.
     ping_ms: i32,
+    debug_ping_in_flight: bool,
+    debug_ping_ms: i32,
 
     // Palette lue au démarrage dans le schéma de couleurs KDE Plasma.
     theme_page: QString,
@@ -239,6 +257,7 @@ impl Default for WirelessMicControllerRust {
             discovered_peers: QString::from(""),
             alarm_key: QString::from(""),
             udp_port: i32::from(DEFAULT_UDP_PORT),
+            debug_udp_port: i32::from(DEFAULT_DEBUG_UDP_PORT),
             emitter_running: false,
             receiver_running: false,
             push_to_talk_mode: true,
@@ -249,6 +268,9 @@ impl Default for WirelessMicControllerRust {
             remote_alarm_sent: false,
             alarm_volume: 0.75,
             receiver_prebuffer_ms: crate::audio::VOICE_PREBUFFER_MS as i32,
+            latency_test_active: false,
+            latency_test_path: QString::from(""),
+            latency_log_dropped: 0,
             feedback_suppressor: true,
             threaded_encoder: false,
             opus_48khz: false,
@@ -261,6 +283,8 @@ impl Default for WirelessMicControllerRust {
             rx_buffer_dropped: 0,
             ping_in_flight: false,
             ping_ms: -1,
+            debug_ping_in_flight: false,
+            debug_ping_ms: -1,
             theme_page: QString::from(&theme.page),
             theme_card: QString::from(&theme.card),
             theme_field: QString::from(&theme.field),
@@ -383,6 +407,8 @@ impl qobject::WirelessMicController {
                 handle.stop();
             }
             self.as_mut().set_receiver_running(false);
+            self.as_mut().set_latency_test_active(false);
+            self.as_mut().set_latency_test_path(QString::from(""));
             self.as_mut().set_alarm_active(false);
             self.as_mut().set_rx_level(0.0);
             self.as_mut()
@@ -536,6 +562,39 @@ impl qobject::WirelessMicController {
         }
     }
 
+    pub fn toggle_latency_test(mut self: Pin<&mut Self>) {
+        let receiver_state = self
+            .as_ref()
+            .rust()
+            .receiver
+            .as_ref()
+            .map(|receiver| Arc::clone(&receiver.state));
+        let Some(receiver_state) = receiver_state else {
+            self.as_mut().set_status_text(QString::from(
+                "Démarrez le récepteur avant le test de latence.",
+            ));
+            return;
+        };
+        if receiver_state.latency_log_active() {
+            let path = receiver_state.stop_latency_log();
+            self.as_mut().set_latency_test_active(false);
+            self.as_mut().set_latency_test_path(QString::from(&path));
+            self.as_mut()
+                .set_status_text(QString::from("Mesure arrêtée. Journal CSV enregistré."));
+        } else {
+            match receiver_state.start_latency_log() {
+                Ok(path) => {
+                    self.as_mut().set_latency_test_active(true);
+                    self.as_mut().set_latency_test_path(QString::from(&path));
+                    self.as_mut().set_latency_log_dropped(0);
+                    self.as_mut()
+                        .set_status_text(QString::from("Mesure de latence active côté récepteur."));
+                }
+                Err(error) => self.as_mut().set_status_text(QString::from(&error)),
+            }
+        }
+    }
+
     pub fn toggle_remote_alarm(mut self: Pin<&mut Self>) {
         let next = !*self.remote_alarm_sent();
         let target = self.target_ip().to_string();
@@ -634,25 +693,72 @@ impl qobject::WirelessMicController {
         });
     }
 
+    pub fn send_debug_ping(mut self: Pin<&mut Self>) {
+        let target = self.target_ip().to_string();
+        let port = (*self.debug_udp_port()).clamp(1024, 65535) as u16;
+        let endpoint = format_target(&target, port);
+        if self.rust().ping_guard.swap(true, Ordering::SeqCst) {
+            self.as_mut()
+                .set_status_text(QString::from("Un test Ping/Pong est déjà en cours…"));
+            return;
+        }
+
+        let qt_thread = self.qt_thread();
+        self.as_mut().set_debug_ping_in_flight(true);
+        self.as_mut().set_status_text(QString::from(&format!(
+            "Test du port diagnostic {endpoint}…"
+        )));
+
+        thread::spawn(move || {
+            let result = ping_target(&target, port, PING_TIMEOUT);
+            let _ = qt_thread.queue(move |mut qobj| {
+                qobj.as_mut()
+                    .rust_mut()
+                    .ping_guard
+                    .store(false, Ordering::SeqCst);
+                let message = match result {
+                    Ok(rtt) => {
+                        let ms = rtt.as_millis().max(1) as i32;
+                        qobj.as_mut().set_debug_ping_ms(ms);
+                        format!("Réponse du port diagnostic {endpoint} en {ms} ms")
+                    }
+                    Err(error) => {
+                        qobj.as_mut().set_debug_ping_ms(-1);
+                        error
+                    }
+                };
+                qobj.as_mut().set_debug_ping_in_flight(false);
+                qobj.as_mut().set_status_text(QString::from(&message));
+            });
+        });
+    }
+
     /// Ouvre le récepteur avec les réglages courants de l'interface.
     fn launch_receiver(self: Pin<&mut Self>) -> Result<ReceiverHandle, String> {
         let port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let debug_port = (*self.debug_udp_port()).clamp(1024, 65535) as u16;
         let alarm_vol = *self.alarm_volume();
         let prebuffer = *self.receiver_prebuffer_ms() as u32;
         let alarm_key = self.alarm_key().to_string();
         let qt_thread = self.qt_thread();
 
-        let handle = start_receiver(port, alarm_vol, alarm_key, move |active| {
-            let _ = qt_thread.queue(move |mut qobj| {
-                qobj.as_mut().set_alarm_active(active);
-                let msg = if active {
-                    "ALARME DÉCLENCHÉE À DISTANCE !"
-                } else {
-                    "Alarme distante désactivée."
-                };
-                qobj.as_mut().set_status_text(QString::from(msg));
-            });
-        })?;
+        let handle = start_receiver_with_debug_port(
+            port,
+            debug_port,
+            alarm_vol,
+            alarm_key,
+            move |active| {
+                let _ = qt_thread.queue(move |mut qobj| {
+                    qobj.as_mut().set_alarm_active(active);
+                    let msg = if active {
+                        "ALARME DÉCLENCHÉE À DISTANCE !"
+                    } else {
+                        "Alarme distante désactivée."
+                    };
+                    qobj.as_mut().set_status_text(QString::from(msg));
+                });
+            },
+        )?;
         handle.state.set_prebuffer_ms(prebuffer);
         Ok(handle)
     }
@@ -795,12 +901,33 @@ impl qobject::WirelessMicController {
                             .as_ref()
                             .map(|r| r.state.rx_buffer_dropped().min(i32::MAX as u64) as i32)
                             .unwrap_or(0);
+                        let (latency_active, latency_path, latency_dropped) = qobj
+                            .as_ref()
+                            .rust()
+                            .receiver
+                            .as_ref()
+                            .map(|r| {
+                                (
+                                    r.state.latency_log_active(),
+                                    r.state.latency_logger.path(),
+                                    r.state
+                                        .latency_logger
+                                        .dropped_records()
+                                        .min(i32::MAX as u64)
+                                        as i32,
+                                )
+                            })
+                            .unwrap_or((false, String::new(), 0));
 
                         qobj.as_mut().set_mic_level(mic_lvl);
                         qobj.as_mut().set_tx_packets(tx_cnt);
                         qobj.as_mut().set_rx_level(rx_lvl);
                         qobj.as_mut().set_rx_packets(rx_cnt);
                         qobj.as_mut().set_rx_buffer_dropped(rx_dropped);
+                        qobj.as_mut().set_latency_test_active(latency_active);
+                        qobj.as_mut()
+                            .set_latency_test_path(QString::from(&latency_path));
+                        qobj.as_mut().set_latency_log_dropped(latency_dropped);
                         qobj.as_mut().recover_audio();
                     })
                     .is_err()

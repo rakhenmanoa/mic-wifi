@@ -8,9 +8,11 @@ use audiopus::coder::{Decoder, Encoder};
 use audiopus::{Application, Bitrate, Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
+#[cfg(test)]
+pub use receiver::start_receiver;
 pub use receiver::{
-    start_receiver, ReceiverHandle, VOICE_PREBUFFER_MAX_MS, VOICE_PREBUFFER_MIN_MS,
-    VOICE_PREBUFFER_MS,
+    start_receiver_with_debug_port, ReceiverHandle, VOICE_PREBUFFER_MAX_MS,
+    VOICE_PREBUFFER_MIN_MS, VOICE_PREBUFFER_MS,
 };
 pub(super) use receiver::UnderrunTracker;
 use socket2::{Domain, Protocol, Socket, Type};

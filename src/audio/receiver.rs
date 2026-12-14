@@ -2,24 +2,26 @@ use audiopus::coder::{Decoder, GenericCtl};
 use audiopus::{Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{
-    build_stream_with_fallback, now_millis, preferred_output_config, stream_error_handler,
-    soft_clip, BandFilter, TAU,
+    BandFilter, TAU, build_stream_with_fallback, now_millis, preferred_output_config, soft_clip,
+    stream_error_handler,
 };
 use crate::protocol::{
-    decode_packet, encode_packet, is_newer_sequence, verify_authenticated_alarm, Packet,
-    AUDIO_SAMPLE_RATE,
+    AUDIO_SAMPLE_RATE, Packet, decode_packet, encode_packet, is_newer_sequence,
+    verify_authenticated_alarm,
 };
 
 /// Opus 48 kHz packets are reduced to the receiver's internal 16 kHz voice
@@ -30,6 +32,270 @@ fn opus_samples_to_voice_rate(samples: &[i16], sample_rate: u32, output: &mut Ve
         16_000 => output.extend_from_slice(samples),
         48_000 => output.extend(samples.iter().step_by(3).copied()),
         _ => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LatencyLogRecord {
+    Packet {
+        time_us: u64,
+        source: SocketAddr,
+        sequence: u32,
+        codec_rate: u32,
+        packet_bytes: usize,
+        buffered_samples: usize,
+        prebuffer_samples: u32,
+        audio_samples_dropped: u64,
+    },
+    Render {
+        time_us: u64,
+        output_frames: usize,
+        buffered_samples: usize,
+        prebuffer_samples: u32,
+        audio_samples_dropped: u64,
+        rx_level: f32,
+    },
+}
+
+enum LatencyLogCommand {
+    Start {
+        path: std::path::PathBuf,
+        reply: SyncSender<Result<(), String>>,
+    },
+    Record(LatencyLogRecord),
+    Stop {
+        dropped_records: u64,
+        reply: SyncSender<()>,
+    },
+}
+
+/// CSV logger whose bounded queue keeps filesystem writes off the audio callback.
+pub struct LatencyLogger {
+    commands: SyncSender<LatencyLogCommand>,
+    active: AtomicBool,
+    dropped_records: AtomicU64,
+    path: Mutex<Option<std::path::PathBuf>>,
+}
+
+impl LatencyLogger {
+    fn new() -> io::Result<Arc<Self>> {
+        let (commands, receiver) = mpsc::sync_channel(4096);
+        thread::Builder::new()
+            .name("mic-wifi-latency-log".into())
+            .spawn(move || latency_log_writer(receiver))?;
+        Ok(Arc::new(Self {
+            commands,
+            active: AtomicBool::new(false),
+            dropped_records: AtomicU64::new(0),
+            path: Mutex::new(None),
+        }))
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn path(&self) -> String {
+        self.path
+            .lock()
+            .ok()
+            .and_then(|path| path.as_ref().map(|path| path.display().to_string()))
+            .unwrap_or_default()
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records.load(Ordering::Relaxed)
+    }
+
+    pub fn start(&self) -> Result<String, String> {
+        if self.is_active() {
+            return Ok(self.path());
+        }
+        let directory = log_directory();
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("Création du dossier de mesure impossible : {error}"))?;
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_micros())
+            .unwrap_or_default();
+        let path = directory.join(format!("mic-wifi-latence-{timestamp}.csv"));
+        let (reply, response) = mpsc::sync_channel(1);
+        self.commands
+            .send(LatencyLogCommand::Start {
+                path: path.clone(),
+                reply,
+            })
+            .map_err(|_| "Le service de journalisation est arrêté.".to_string())?;
+        response
+            .recv()
+            .map_err(|_| "Le fichier de mesure n'a pas pu être ouvert.".to_string())??;
+        if let Ok(mut current_path) = self.path.lock() {
+            *current_path = Some(path.clone());
+        }
+        self.dropped_records.store(0, Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+        Ok(path.display().to_string())
+    }
+
+    pub fn stop(&self) -> String {
+        if self.active.swap(false, Ordering::AcqRel) {
+            let (reply, response) = mpsc::sync_channel(1);
+            if self
+                .commands
+                .send(LatencyLogCommand::Stop {
+                    dropped_records: self.dropped_records(),
+                    reply,
+                })
+                .is_ok()
+            {
+                let _ = response.recv();
+            }
+        }
+        self.path()
+    }
+
+    fn record_packet(
+        &self,
+        source: SocketAddr,
+        sequence: u32,
+        codec_rate: u32,
+        packet_bytes: usize,
+        buffered_samples: usize,
+        prebuffer_samples: u32,
+        audio_samples_dropped: u64,
+    ) {
+        self.record(LatencyLogRecord::Packet {
+            time_us: monotonic_micros(),
+            source,
+            sequence,
+            codec_rate,
+            packet_bytes,
+            buffered_samples,
+            prebuffer_samples,
+            audio_samples_dropped,
+        });
+    }
+
+    fn record_render(
+        &self,
+        output_frames: usize,
+        buffered_samples: usize,
+        prebuffer_samples: u32,
+        audio_samples_dropped: u64,
+        rx_level: f32,
+    ) {
+        self.record(LatencyLogRecord::Render {
+            time_us: monotonic_micros(),
+            output_frames,
+            buffered_samples,
+            prebuffer_samples,
+            audio_samples_dropped,
+            rx_level,
+        });
+    }
+
+    fn record(&self, record: LatencyLogRecord) {
+        if !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(TrySendError::Full(_)) =
+            self.commands.try_send(LatencyLogCommand::Record(record))
+        {
+            self.dropped_records.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+fn log_directory() -> std::path::PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/state"))
+        })
+        .unwrap_or_else(std::env::temp_dir)
+        .join("mic-wifi")
+}
+
+fn monotonic_micros() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_micros()
+        .min(u64::MAX as u128) as u64
+}
+
+fn latency_log_writer(receiver: mpsc::Receiver<LatencyLogCommand>) {
+    let mut writer: Option<BufWriter<File>> = None;
+    while let Ok(command) = receiver.recv() {
+        match command {
+            LatencyLogCommand::Start { path, reply } => {
+                let result = File::create(&path)
+                    .map(BufWriter::new)
+                    .and_then(|mut file| {
+                        writeln!(
+                            file,
+                            "event,time_us,source,sequence,codec_rate,packet_bytes,output_frames,buffered_samples,prebuffer_samples,audio_samples_dropped,rx_level,log_records_dropped"
+                        )?;
+                        writeln!(file, "start,{},,,,,,,,,,", monotonic_micros())?;
+                        writer = Some(file);
+                        Ok(())
+                    })
+                    .map_err(|error| format!("Ouverture du journal impossible : {error}"));
+                let _ = reply.send(result);
+            }
+            LatencyLogCommand::Record(record) => {
+                if let Some(file) = writer.as_mut() {
+                    let _ = write_latency_record(file, record);
+                }
+            }
+            LatencyLogCommand::Stop {
+                dropped_records,
+                reply,
+            } => {
+                if let Some(mut file) = writer.take() {
+                    let mut columns = vec![String::new(); 12];
+                    columns[0] = "stop".into();
+                    columns[1] = monotonic_micros().to_string();
+                    columns[11] = dropped_records.to_string();
+                    let _ = writeln!(file, "{}", columns.join(","));
+                    let _ = file.flush();
+                }
+                let _ = reply.send(());
+            }
+        }
+    }
+    if let Some(mut file) = writer {
+        let _ = file.flush();
+    }
+}
+
+fn write_latency_record(writer: &mut BufWriter<File>, record: LatencyLogRecord) -> io::Result<()> {
+    match record {
+        LatencyLogRecord::Packet {
+            time_us,
+            source,
+            sequence,
+            codec_rate,
+            packet_bytes,
+            buffered_samples,
+            prebuffer_samples,
+            audio_samples_dropped,
+        } => writeln!(
+            writer,
+            "packet,{time_us},{source},{sequence},{codec_rate},{packet_bytes},,{buffered_samples},{prebuffer_samples},{audio_samples_dropped},,"
+        ),
+        LatencyLogRecord::Render {
+            time_us,
+            output_frames,
+            buffered_samples,
+            prebuffer_samples,
+            audio_samples_dropped,
+            rx_level,
+        } => writeln!(
+            writer,
+            "render,{time_us},,,,,{output_frames},{buffered_samples},{prebuffer_samples},{audio_samples_dropped},{rx_level:.6},"
+        ),
     }
 }
 
@@ -112,13 +378,19 @@ pub struct ReceiverState {
     /// stable supporte la valeur minimale ; sur Wi-Fi instable, l'augmenter
     /// échange un peu de latence contre beaucoup moins de coupures.
     pub prebuffer_ms: AtomicU32,
+    /// Target including the adaptive jitter margin, in 16 kHz samples.
+    pub effective_prebuffer_samples: AtomicU32,
+    pub buffered_samples: AtomicU32,
+    pub latency_logger: Arc<LatencyLogger>,
     /// Le flux de sortie est tombé en panne : il faut le rouvrir.
     pub stream_failed: Arc<AtomicBool>,
 }
 
 impl ReceiverState {
-    pub fn new(alarm_volume: f32) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(alarm_volume: f32) -> Result<Arc<Self>, String> {
+        let latency_logger = LatencyLogger::new()
+            .map_err(|error| format!("Démarrage du journal de latence impossible : {error}"))?;
+        Ok(Arc::new(Self {
             running: AtomicBool::new(true),
             alarm_active: AtomicBool::new(false),
             alarm_volume_bits: AtomicU32::new(alarm_volume.clamp(0.0, 1.0).to_bits()),
@@ -127,8 +399,11 @@ impl ReceiverState {
             rx_buffer_dropped: AtomicU64::new(0),
             input_rate: AtomicU32::new(AUDIO_SAMPLE_RATE),
             prebuffer_ms: AtomicU32::new(VOICE_PREBUFFER_MS),
+            effective_prebuffer_samples: AtomicU32::new(VOICE_PREBUFFER_SAMPLES as u32),
+            buffered_samples: AtomicU32::new(0),
+            latency_logger,
             stream_failed: Arc::new(AtomicBool::new(false)),
-        })
+        }))
     }
 
     /// Sets the user-requested jitter-buffer floor, in milliseconds.
@@ -172,18 +447,35 @@ impl ReceiverState {
     pub fn stream_failed(&self) -> bool {
         self.stream_failed.load(Ordering::Relaxed)
     }
+
+    pub fn latency_log_active(&self) -> bool {
+        self.latency_logger.is_active()
+    }
+
+    pub fn start_latency_log(&self) -> Result<String, String> {
+        self.latency_logger.start()
+    }
+
+    pub fn stop_latency_log(&self) -> String {
+        self.latency_logger.stop()
+    }
 }
 
 pub struct ReceiverHandle {
     pub state: Arc<ReceiverState>,
     _stream: Stream,
     udp_thread: Option<JoinHandle<()>>,
+    debug_thread: Option<JoinHandle<()>>,
 }
 
 impl ReceiverHandle {
     pub fn stop(mut self) {
+        self.state.stop_latency_log();
         self.state.running.store(false, Ordering::Relaxed);
         if let Some(handle) = self.udp_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.debug_thread.take() {
             let _ = handle.join();
         }
         drop(self._stream);
@@ -211,8 +503,48 @@ fn bind_udp_receiver(port: u16) -> io::Result<UdpSocket> {
 }
 
 /// Starts listening on UDP `port`, playing incoming voice audio and optional alarm siren.
+#[cfg(test)]
 pub fn start_receiver<F>(
     port: u16,
+    initial_alarm_volume: f32,
+    alarm_key: String,
+    on_alarm_changed: F,
+) -> Result<ReceiverHandle, String>
+where
+    F: Fn(bool) + Send + 'static,
+{
+    start_receiver_inner(
+        port,
+        None,
+        initial_alarm_volume,
+        alarm_key,
+        on_alarm_changed,
+    )
+}
+
+/// Starts a receiver with a second UDP port dedicated to diagnostic Ping/Pong.
+pub fn start_receiver_with_debug_port<F>(
+    port: u16,
+    debug_port: u16,
+    initial_alarm_volume: f32,
+    alarm_key: String,
+    on_alarm_changed: F,
+) -> Result<ReceiverHandle, String>
+where
+    F: Fn(bool) + Send + 'static,
+{
+    start_receiver_inner(
+        port,
+        Some(debug_port),
+        initial_alarm_volume,
+        alarm_key,
+        on_alarm_changed,
+    )
+}
+
+fn start_receiver_inner<F>(
+    port: u16,
+    debug_port: Option<u16>,
     initial_alarm_volume: f32,
     alarm_key: String,
     on_alarm_changed: F,
@@ -225,6 +557,17 @@ where
     socket
         .set_read_timeout(Some(Duration::from_millis(50)))
         .map_err(|e| format!("Configuration timeout UDP impossible: {e}"))?;
+    let debug_socket = debug_port
+        .map(|debug_port| {
+            let socket = bind_udp_receiver(debug_port).map_err(|error| {
+                format!("Impossible d'écouter sur le port de diagnostic UDP {debug_port}: {error}")
+            })?;
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .map_err(|error| format!("Configuration du port diagnostic impossible: {error}"))?;
+            Ok::<_, String>(socket)
+        })
+        .transpose()?;
 
     let host = cpal::default_host();
     let device = host
@@ -246,11 +589,12 @@ where
         ));
     }
 
-    let state = ReceiverState::new(initial_alarm_volume);
+    let state = ReceiverState::new(initial_alarm_volume)?;
     let rb = HeapRb::<i16>::new(AUDIO_SAMPLE_RATE as usize);
     let (mut prod, mut cons) = rb.split();
 
     let out_state = Arc::clone(&state);
+    let render_logger = Arc::clone(&state.latency_logger);
 
     let mut resample_acc: f64 = 0.0;
     let mut current_sample: f32 = 0.0;
@@ -355,6 +699,10 @@ where
         if !buffer_started && cons.occupied_len() >= prebuffer_target {
             buffer_started = true;
         }
+        out_state.effective_prebuffer_samples.store(
+            prebuffer_target.min(u32::MAX as usize) as u32,
+            Ordering::Relaxed,
+        );
         let voice_ready = buffer_started;
 
         for _ in 0..out_len {
@@ -402,6 +750,18 @@ where
         out_state
             .rx_level_bits
             .store((rms * 2.2).clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        let buffered_samples = cons.occupied_len();
+        out_state.buffered_samples.store(
+            buffered_samples.min(u32::MAX as usize) as u32,
+            Ordering::Relaxed,
+        );
+        render_logger.record_render(
+            out_len,
+            buffered_samples,
+            prebuffer_target.min(u32::MAX as usize) as u32,
+            out_state.rx_buffer_dropped.load(Ordering::Relaxed),
+            (rms * 2.2).clamp(0.0, 1.0),
+        );
     };
 
     let fill_shared: Arc<Mutex<dyn FnMut(usize, &mut Vec<f32>) + Send>> =
@@ -483,6 +843,7 @@ where
     // Décodeur Opus du flux entrant. Un pair plus ancien peut encore envoyer
     // du PCM16 brut : les deux formats restent acceptés.
     let udp_state = Arc::clone(&state);
+    let packet_logger = Arc::clone(&state.latency_logger);
     let udp_thread = thread::spawn(move || {
         let mut buf = [0u8; 2048];
         // 120 ms à 48 kHz : large pour n'importe quelle trame Opus acceptée.
@@ -499,6 +860,27 @@ where
                 Ok((len, src)) => {
                     if let Some(pkt) = decode_packet(&buf[..len]) {
                         udp_state.rx_packets.fetch_add(1, Ordering::Relaxed);
+                        match &pkt {
+                            Packet::Audio {
+                                seq, sample_rate, ..
+                            }
+                            | Packet::OpusAudio {
+                                seq, sample_rate, ..
+                            } => {
+                                packet_logger.record_packet(
+                                    src,
+                                    *seq,
+                                    *sample_rate,
+                                    len,
+                                    udp_state.buffered_samples.load(Ordering::Relaxed) as usize,
+                                    udp_state
+                                        .effective_prebuffer_samples
+                                        .load(Ordering::Relaxed),
+                                    udp_state.rx_buffer_dropped.load(Ordering::Relaxed),
+                                );
+                            }
+                            _ => {}
+                        }
                         if matches!(&pkt, Packet::Audio { .. } | Packet::OpusAudio { .. }) {
                             let now = Instant::now();
                             last_audio_seen.retain(|_, seen| {
@@ -684,9 +1066,47 @@ where
         }
     });
 
+    let debug_thread = if let Some(socket) = debug_socket {
+        let debug_state = Arc::clone(&state);
+        match thread::Builder::new()
+            .name("mic-wifi-debug-port".into())
+            .spawn(move || {
+                let mut buffer = [0u8; 64];
+                while debug_state.running.load(Ordering::Relaxed) {
+                    match socket.recv_from(&mut buffer) {
+                        Ok((len, source)) => {
+                            if let Some(Packet::Ping { timestamp_ms }) =
+                                decode_packet(&buffer[..len])
+                            {
+                                let response = encode_packet(&Packet::Pong { timestamp_ms });
+                                let _ = socket.send_to(&response, source);
+                            }
+                        }
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                || error.kind() == io::ErrorKind::TimedOut => {}
+                        Err(error) => {
+                            eprintln!("Erreur port diagnostic UDP: {error}");
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+            }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                state.running.store(false, Ordering::Relaxed);
+                let _ = udp_thread.join();
+                return Err(format!("Démarrage du port diagnostic impossible : {error}"));
+            }
+        }
+    } else {
+        None
+    };
+
     Ok(ReceiverHandle {
         state,
         _stream: stream,
         udp_thread: Some(udp_thread),
+        debug_thread,
     })
 }

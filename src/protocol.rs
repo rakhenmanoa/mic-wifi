@@ -6,6 +6,8 @@ pub const MAGIC: [u8; 4] = *b"WMIC";
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const AUDIO_SAMPLE_RATE: u32 = 16_000;
 pub const DEFAULT_UDP_PORT: u16 = 45454;
+/// Dedicated UDP port for sender/receiver diagnostic Ping/Pong traffic.
+pub const DEFAULT_DEBUG_UDP_PORT: u16 = 45456;
 /// 5 ms at 16 kHz. Shorter packets cut the packetisation delay in half (and
 /// the receiver's minimum prebuffer follows the same value), at the cost of
 /// sending twice as many small datagrams (~1.4 kB/s of headers).
