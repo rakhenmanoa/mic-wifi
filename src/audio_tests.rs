@@ -130,7 +130,11 @@ fn measure_packet_cadence_for_mode(threaded_encoder: bool) {
     let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
     println!(
         "encodeur {} : premier paquet {:.2} ms, {} paquets, pertes estimées {}, intervalle moyen {:.2} ms, min {:.2} ms, max {:.2} ms, {:.0} octets utiles/paquet",
-        if threaded_encoder { "threadé" } else { "direct" },
+        if threaded_encoder {
+            "threadé"
+        } else {
+            "direct"
+        },
         arrivals.first().copied().unwrap_or_default().as_secs_f64() * 1000.0,
         arrivals.len(),
         lost_sequences,

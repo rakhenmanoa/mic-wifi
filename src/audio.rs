@@ -1,20 +1,20 @@
 use crate::feedback::{Biquad, FeedbackSuppressor};
 mod receiver;
 use crate::protocol::{
-    decode_packet, encode_authenticated_alarm, encode_opus_into, encode_packet, resolve_target,
-    Packet, AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLES_PER_PACKET,
+    AUDIO_SAMPLE_RATE, MAX_AUDIO_SAMPLES_PER_PACKET, Packet, decode_packet,
+    encode_authenticated_alarm, encode_opus_into, encode_packet, resolve_target,
 };
 use audiopus::coder::{Decoder, Encoder};
 use audiopus::{Application, Bitrate, Channels as OpusChannels, SampleRate as OpusRate};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
+pub(super) use receiver::UnderrunTracker;
 #[cfg(test)]
 pub use receiver::start_receiver;
 pub use receiver::{
-    start_receiver_with_debug_port, ReceiverHandle, VOICE_PREBUFFER_MAX_MS,
-    VOICE_PREBUFFER_MIN_MS, VOICE_PREBUFFER_MS,
+    ReceiverHandle, VOICE_PREBUFFER_MAX_MS, VOICE_PREBUFFER_MIN_MS, VOICE_PREBUFFER_MS,
+    start_receiver_with_debug_port,
 };
-pub(super) use receiver::UnderrunTracker;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::f32::consts::TAU;
 use std::io;
@@ -443,7 +443,11 @@ pub fn start_emitter(
     let state_cb = Arc::clone(&state);
     let mut seq: u32 = 0;
     let mut phase: f64 = 0.0;
-    let opus_sample_rate = if opus_48khz { 48_000 } else { AUDIO_SAMPLE_RATE };
+    let opus_sample_rate = if opus_48khz {
+        48_000
+    } else {
+        AUDIO_SAMPLE_RATE
+    };
     let opus_rate = if opus_48khz {
         OpusRate::Hz48000
     } else {
@@ -474,8 +478,7 @@ pub fn start_emitter(
     // real-time CPAL callback. A full queue drops one frame instead of
     // blocking microphone capture or accumulating latency.
     let (threaded_sender, encoder_thread) = if threaded_encoder {
-        let (sender, receiver) =
-            mpsc::sync_channel::<(u32, [i16; OPUS_MAX_FRAME_SAMPLES])>(4);
+        let (sender, receiver) = mpsc::sync_channel::<(u32, [i16; OPUS_MAX_FRAME_SAMPLES])>(4);
         let worker_socket = socket
             .try_clone()
             .map_err(|e| format!("Impossible de dupliquer le socket UDP: {e}"))?;
@@ -483,11 +486,8 @@ pub fn start_emitter(
         let worker = thread::Builder::new()
             .name("mic-opus-encoder".into())
             .spawn(move || {
-                let Ok(mut encoder) = Encoder::new(
-                    opus_rate,
-                    OpusChannels::Mono,
-                    OPUS_APPLICATION,
-                ) else {
+                let Ok(mut encoder) = Encoder::new(opus_rate, OpusChannels::Mono, OPUS_APPLICATION)
+                else {
                     eprintln!("Initialisation du codec Opus impossible dans le thread audio");
                     return;
                 };
@@ -509,12 +509,7 @@ pub fn start_emitter(
                     let Ok(len) = encoder.encode(&frame[..frame_samples], &mut encoded) else {
                         continue;
                     };
-                    encode_opus_into(
-                        frame_seq,
-                        opus_sample_rate,
-                        &encoded[..len],
-                        &mut datagram,
-                    );
+                    encode_opus_into(frame_seq, opus_sample_rate, &encoded[..len], &mut datagram);
                     if worker_socket.send_to(&datagram, target_addr).is_ok() {
                         worker_state.tx_packets.fetch_add(1, Ordering::Relaxed);
                     }
