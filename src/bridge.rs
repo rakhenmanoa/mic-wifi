@@ -10,6 +10,7 @@ pub mod qobject {
         #[qml_element]
         #[qproperty(QString, local_ip)]
         #[qproperty(QString, target_ip)]
+        #[qproperty(QString, discovered_peers)]
         #[qproperty(QString, alarm_key)]
         #[qproperty(i32, udp_port)]
         #[qproperty(bool, emitter_running)]
@@ -95,6 +96,12 @@ pub mod qobject {
 
         #[qinvokable]
         fn send_ping(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn refresh_discovered_peers(self: Pin<&mut WirelessMicController>);
+
+        #[qinvokable]
+        fn select_discovered_peer(self: Pin<&mut WirelessMicController>, index: i32);
     }
 
     impl cxx_qt::Threading for WirelessMicController {}
@@ -104,6 +111,7 @@ use crate::audio::{
     list_input_devices, now_millis, ping_target, send_authenticated_alarm, start_emitter,
     start_receiver, EmitterHandle, ReceiverHandle,
 };
+use crate::discovery::DiscoveryHandle;
 use crate::protocol::{detect_local_ip, format_target, DEFAULT_UDP_PORT};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
@@ -151,6 +159,7 @@ fn send_alarm_repeats(target: String, port: u16, active: bool, command_id: u64, 
 pub struct WirelessMicControllerRust {
     local_ip: QString,
     target_ip: QString,
+    discovered_peers: QString,
     alarm_key: QString,
     udp_port: i32,
     emitter_running: bool,
@@ -200,6 +209,7 @@ pub struct WirelessMicControllerRust {
 
     emitter: Option<EmitterHandle>,
     receiver: Option<ReceiverHandle>,
+    discovery: Option<DiscoveryHandle>,
     telemetry_running: Arc<AtomicBool>,
     /// Numéro de génération du fil de télémétrie : un nouveau fil invalide
     /// l'ancien, ce qui évite d'en cumuler deux si on arrête puis relance
@@ -216,9 +226,17 @@ impl Default for WirelessMicControllerRust {
         let theme = crate::theme::load();
 
         let ip = detect_local_ip();
+        let discovery = match DiscoveryHandle::start(DEFAULT_UDP_PORT) {
+            Ok(discovery) => Some(discovery),
+            Err(error) => {
+                eprintln!("Découverte réseau indisponible : {error}");
+                None
+            }
+        };
         Self {
             local_ip: QString::from(&ip),
             target_ip: QString::from("127.0.0.1"),
+            discovered_peers: QString::from(""),
             alarm_key: QString::from(""),
             udp_port: i32::from(DEFAULT_UDP_PORT),
             emitter_running: false,
@@ -257,6 +275,7 @@ impl Default for WirelessMicControllerRust {
             theme_warning: QString::from(&theme.warning),
             emitter: None,
             receiver: None,
+            discovery,
             telemetry_running: Arc::new(AtomicBool::new(false)),
             telemetry_epoch: Arc::new(AtomicU32::new(0)),
             ping_guard: AtomicBool::new(false),
@@ -266,6 +285,49 @@ impl Default for WirelessMicControllerRust {
 }
 
 impl qobject::WirelessMicController {
+    pub fn refresh_discovered_peers(mut self: Pin<&mut Self>) {
+        let emitter_running = *self.emitter_running();
+        let receiver_running = *self.receiver_running();
+        let audio_port = (*self.udp_port()).clamp(1024, 65535) as u16;
+        let peers = self
+            .as_ref()
+            .rust()
+            .discovery
+            .as_ref()
+            .map(|discovery| {
+                discovery
+                    .state
+                    .set_status(emitter_running, receiver_running, audio_port);
+                discovery.state.formatted_peers()
+            })
+            .unwrap_or_default();
+        if self.discovered_peers().to_string() != peers {
+            self.as_mut().set_discovered_peers(QString::from(&peers));
+        }
+    }
+
+    pub fn select_discovered_peer(mut self: Pin<&mut Self>, index: i32) {
+        if index < 0 {
+            return;
+        }
+        let peers = self.discovered_peers().to_string();
+        let Some(entry) = peers.lines().nth(index as usize) else {
+            return;
+        };
+        let mut fields = entry.split('|');
+        let (Some(ip), Some(port)) = (fields.next(), fields.next()) else {
+            return;
+        };
+        let (Ok(ip), Ok(port)) = (ip.parse::<std::net::Ipv4Addr>(), port.parse::<u16>()) else {
+            return;
+        };
+        self.as_mut().set_target_ip(QString::from(&ip.to_string()));
+        self.as_mut().set_udp_port(i32::from(port));
+        self.as_mut().set_status_text(QString::from(&format!(
+            "Appareil réseau sélectionné : {ip}:{port}"
+        )));
+    }
+
     pub fn toggle_emitter(mut self: Pin<&mut Self>) {
         if *self.emitter_running() {
             if let Some(handle) = self.as_mut().rust_mut().emitter.take() {

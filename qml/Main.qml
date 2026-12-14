@@ -185,6 +185,12 @@ ApplicationWindow {
         onTriggered: root.alarmFlash = !root.alarmFlash
         onRunningChanged: if (!running) root.alarmFlash = false
     }
+    Timer {
+        interval: 1000
+        running: true
+        repeat: true
+        onTriggered: ctrl.refresh_discovered_peers()
+    }
 
     // Raccourci barre Espace pour Push-to-Talk
     Item {
@@ -477,6 +483,22 @@ ApplicationWindow {
         }
     }
 
+    component DiscoveredPeerPicker: VCombo {
+        model: {
+            var peers = ctrl.discovered_peers.split("\n").filter(function (entry) {
+                return entry.length > 0
+            })
+            return peers.length > 0
+                ? peers.map(function (entry) {
+                    var fields = entry.split("|")
+                    return fields[0] + ":" + fields[1] + " — " + fields[2]
+                })
+                : ["Recherche d'appareils sur le réseau…"]
+        }
+        enabled: ctrl.discovered_peers.length > 0
+        onActivated: (index) => ctrl.select_discovered_peer(index)
+    }
+
     // Curseur aux couleurs du thème
     component VSlider: Slider {
         id: s
@@ -623,6 +645,7 @@ ApplicationWindow {
                 font.pixelSize: mr.touch ? 12 : 11
             }
         }
+
         LevelMeter {
             Layout.fillWidth: true
             implicitHeight: mr.touch ? 18 : 14
@@ -816,6 +839,11 @@ ApplicationWindow {
                        : (ctrl.ping_ms >= 0 ? ctrl.ping_ms + " ms" : "— ms")
                 tone: ctrl.ping_in_flight ? theme.accent : root.pingTone(ctrl.ping_ms)
             }
+        }
+
+        DiscoveredPeerPicker {
+            visible: !tx.touch
+            Layout.fillWidth: true
         }
 
         Label {
@@ -1166,6 +1194,16 @@ ApplicationWindow {
         }
 
         Label {
+            text: "Appareils détectés sur le réseau local"
+            color: theme.textMuted
+            font.pixelSize: 13
+        }
+        DiscoveredPeerPicker {
+            Layout.fillWidth: true
+            implicitHeight: 46
+        }
+
+        Label {
             Layout.fillWidth: true
             visible: !ctrl.emitter_running && ctrl.target_ip.length > 0 && !root.isValidIPv4(ctrl.target_ip)
             text: "Adresse IPv4 attendue, par exemple 192.168.1.50"
@@ -1257,7 +1295,8 @@ ApplicationWindow {
                     Label {
                         text: root.isMobile
                               ? ctrl.local_ip + " · UDP " + ctrl.udp_port
-                              : "IP locale " + ctrl.local_ip + "   ·   Opus 16 kHz mono sur UDP"
+                              : "IP locale " + ctrl.local_ip + "   ·   Opus "
+                                + (ctrl.opus_48khz ? "48" : "16") + " kHz mono sur UDP"
                         font.pixelSize: 12
                         color: theme.textMuted
                         elide: Text.ElideRight
