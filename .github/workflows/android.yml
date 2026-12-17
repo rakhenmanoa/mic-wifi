@@ -13,7 +13,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  QT_VERSION: "6.11.1"
+  QT_VERSION: "6.8.3"
   ANDROID_API_LEVEL: "28"
   NDK_VERSION: "27.2.12479018"
 
