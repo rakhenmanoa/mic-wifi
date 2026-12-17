@@ -16,6 +16,7 @@ env:
   QT_VERSION: "6.8.3"
   ANDROID_API_LEVEL: "28"
   NDK_VERSION: "27.2.12479018"
+  AQT_VERSION: "3.3.0"
 
 jobs:
   rust-checks:
@@ -23,22 +24,36 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install aqtinstall
+        run: pip install aqtinstall==${{ env.AQT_VERSION }}
+
+      - name: Install Qt (host)
+        run: |
+          aqt install-qt linux desktop ${{ env.QT_VERSION }} gcc_64 -O ${{ runner.temp }}/Qt -m qtdeclarative
+          echo "QT_DIR=${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/gcc_64" >> $GITHUB_ENV
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
-      - name: Install Qt (host)
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          host: linux
-          target: desktop
-          arch: gcc_64
-          cache: true
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
+
       - name: Run tests
-        run: cargo test --release
+        env:
+          QT_DIR: ${{ env.QT_DIR }}
+        run: |
+          export PATH="$QT_DIR/bin:$PATH"
+          cargo test --release
 
   build:
     name: Build APK (${{ matrix.abi }})
@@ -50,6 +65,14 @@ jobs:
         abi: [arm64-v8a, x86_64]
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install aqtinstall
+        run: pip install aqtinstall==${{ env.AQT_VERSION }}
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -79,35 +102,23 @@ jobs:
           key: android-${{ matrix.abi }}
 
       - name: Install Qt (host tools)
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          host: linux
-          target: desktop
-          arch: gcc_64
-          dir: ${{ runner.temp }}/Qt
-          cache: true
+        run: |
+          aqt install-qt linux desktop ${{ env.QT_VERSION }} gcc_64 -O ${{ runner.temp }}/Qt -m qtdeclarative
 
       - name: Install Qt (Android kit)
-        uses: jurplel/install-qt-action@v4
         env:
           ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_ROOT }}
           ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
-        with:
-          version: ${{ env.QT_VERSION }}
-          host: linux
-          target: android
-          arch: ${{ matrix.abi == 'arm64-v8a' && 'android_arm64_v8a' || 'android_x86_64' }}
-          modules: qtdeclarative
-          dir: ${{ runner.temp }}/Qt
-          cache: true
+        run: |
+          ARCH=${{ matrix.abi == 'arm64-v8a' && 'android_arm64_v8a' || 'android_x86_64' }}
+          aqt install-qt all_os android ${{ env.QT_VERSION }} $ARCH -O ${{ runner.temp }}/Qt -m qtdeclarative
 
       - name: Resolve Qt paths
         run: |
           QT_ROOT="${{ runner.temp }}/Qt"
-          HOST_DIR=$(ls -d "$QT_ROOT"/*/gcc_64 | head -n1)
-          ANDROID_DIR=$(ls -d "$QT_ROOT"/*/${{ matrix.abi == 'arm64-v8a' && 'android_arm64_v8a' || 'android_x86_64' }} | head -n1)
+          HOST_DIR=$(ls -d "$QT_ROOT/${{ env.QT_VERSION }}/gcc_64" | head -n1)
+          ANDROID_DIR=$(ls -d "$QT_ROOT/${{ env.QT_VERSION }}/${{ matrix.abi == 'arm64-v8a' && 'android_arm64_v8a' || 'android_x86_64' }}" | head -n1)
           echo "QT_HOST_PATH=$HOST_DIR" >> $GITHUB_ENV
           echo "QT_ANDROID_PATH=$ANDROID_DIR" >> $GITHUB_ENV
           echo "Host: $HOST_DIR"
