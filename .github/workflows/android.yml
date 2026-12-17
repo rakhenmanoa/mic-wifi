@@ -35,7 +35,7 @@ jobs:
 
       - name: Install Qt (host)
         run: |
-          aqt install-qt linux desktop ${{ env.QT_VERSION }} gcc_64 -O ${{ runner.temp }}/Qt -m qtdeclarative
+          aqt install-qt linux desktop ${{ env.QT_VERSION }} linux_gcc_64 -O ${{ runner.temp }}/Qt
           echo "QT_DIR=${{ runner.temp }}/Qt/${{ env.QT_VERSION }}/gcc_64" >> $GITHUB_ENV
 
       - name: Set up JDK 21
@@ -103,7 +103,7 @@ jobs:
 
       - name: Install Qt (host tools)
         run: |
-          aqt install-qt linux desktop ${{ env.QT_VERSION }} gcc_64 -O ${{ runner.temp }}/Qt -m qtdeclarative
+          aqt install-qt linux desktop ${{ env.QT_VERSION }} linux_gcc_64 -O ${{ runner.temp }}/Qt
 
       - name: Install Qt (Android kit)
         env:
@@ -112,7 +112,7 @@ jobs:
           ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
         run: |
           ARCH=${{ matrix.abi == 'arm64-v8a' && 'android_arm64_v8a' || 'android_x86_64' }}
-          aqt install-qt all_os android ${{ env.QT_VERSION }} $ARCH -O ${{ runner.temp }}/Qt -m qtdeclarative
+          aqt install-qt all_os android ${{ env.QT_VERSION }} $ARCH -O ${{ runner.temp }}/Qt
 
       - name: Resolve Qt paths
         run: |
