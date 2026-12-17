@@ -1,7 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import Qt.labs.platform as Platform
 import com.wirelessmic.alarm 1.0
 
 ApplicationWindow {
@@ -72,8 +71,15 @@ ApplicationWindow {
     // Fermer la fenêtre la masque tant qu'une zone de notification permet de
     // la rouvrir. Sans elle (téléphone, GNOME…), la fermer quitte vraiment :
     // sinon l'application resterait active, introuvable et sans moyen d'arrêt.
+    readonly property bool trayAvailable: trayLoader.item ? trayLoader.item.available : false
+    onTrayAvailableChanged: root.updateQuitOnClose()
+
+    function updateQuitOnClose() {
+        Qt.quitOnLastWindowClosed = !root.trayAvailable
+    }
+
     Component.onCompleted: {
-        Qt.quitOnLastWindowClosed = !tray.available
+        root.updateQuitOnClose()
         Qt.callLater(function () {
             if (ctrl.auto_start_receiver)
                 ctrl.toggle_receiver()
@@ -82,52 +88,24 @@ ApplicationWindow {
         })
     }
 
-    Platform.SystemTrayIcon {
-        id: tray
-        visible: true
-        icon.source: "qrc:/mic-wifi.svg"
-        tooltip: "mic-wifi — " + ctrl.status_text
-
-        onActivated: function (reason) {
-            if (reason === Platform.SystemTrayIcon.Trigger || reason === Platform.SystemTrayIcon.DoubleClick)
-                root.toggleWindow()
-        }
-
-        menu: Platform.Menu {
-            Platform.MenuItem {
-                text: root.visible ? "Masquer la fenêtre" : "Afficher la fenêtre"
-                onTriggered: root.toggleWindow()
-            }
-
-            Platform.MenuSeparator {}
-
-            Platform.MenuItem {
-                text: "Micro (émission)"
-                checkable: true
-                checked: ctrl.emitter_running
-                onTriggered: ctrl.toggle_emitter()
-            }
-
-            Platform.MenuItem {
-                text: "Haut-parleur (réception)"
-                checkable: true
-                checked: ctrl.receiver_running
-                onTriggered: ctrl.toggle_receiver()
-            }
-
-            Platform.MenuItem {
-                text: "Couper la sirène"
-                visible: ctrl.alarm_active
-                enabled: ctrl.alarm_active
-                onTriggered: ctrl.silence_local_alarm()
-            }
-
-            Platform.MenuSeparator {}
-
-            Platform.MenuItem {
-                text: "Quitter"
-                onTriggered: Qt.quit()
-            }
+    // Android n'a pas de barre d'état système : le composant Tray (qui importe
+    // Qt.labs.platform) n'est chargé que sur les plateformes de bureau.
+    Loader {
+        id: trayLoader
+        active: Qt.platform.os !== "android"
+        source: "Tray.qml"
+        onLoaded: {
+            item.statusText = Qt.binding(function () { return ctrl.status_text })
+            item.emitterRunning = Qt.binding(function () { return ctrl.emitter_running })
+            item.receiverRunning = Qt.binding(function () { return ctrl.receiver_running })
+            item.alarmActive = Qt.binding(function () { return ctrl.alarm_active })
+            item.windowVisible = Qt.binding(function () { return root.visible })
+            item.toggleWindowRequested.connect(root.toggleWindow)
+            item.toggleEmitterRequested.connect(ctrl.toggle_emitter)
+            item.toggleReceiverRequested.connect(ctrl.toggle_receiver)
+            item.silenceAlarmRequested.connect(ctrl.silence_local_alarm)
+            item.quitRequested.connect(Qt.quit)
+            root.updateQuitOnClose()
         }
     }
     // @tray-end
@@ -170,7 +148,7 @@ ApplicationWindow {
 
     // Option interface mobile : manuelle ou automatique si l'écran est étroit (téléphone)
     property bool manualMobileMode: false
-    readonly property bool isMobile: manualMobileMode || root.width < 620
+    readonly property bool isMobile: Qt.platform.os === "android" || manualMobileMode || root.width < 620
     property int mobileTab: 0 // 0 = Micro Karaoké, 1 = Haut-parleur, 2 = Réseau
 
     function toggleInterfaceMode() {
@@ -1449,6 +1427,7 @@ ApplicationWindow {
                 }
 
                 VButton {
+                    visible: Qt.platform.os !== "android"
                     variant: "ghost"
                     fontSize: 12
                     implicitHeight: 36

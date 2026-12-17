@@ -56,6 +56,39 @@ cd packaging
 makepkg -si
 ```
 
+## Portage Android
+
+Le portage Android réutilise la même interface QML et le même moteur Rust/CPAL
+(backend Oboe), avec une entrée C++ Qt pour `QtActivity` :
+
+- interface tactile forcée (vue mobile à 3 onglets), sans zone de notification
+  de bureau (`Tray.qml` n'est chargé que hors Android) ;
+- demande de la permission `RECORD_AUDIO` au démarrage et initialisation du
+  contexte JNI attendu par CPAL/Oboe ;
+- permissions réseau local (UDP audio, alarme, découverte) déclarées dans
+  `packaging/android/package/AndroidManifest.xml` ;
+- icônes de lancement générées dans `packaging/android/package/res/`.
+
+Prérequis : Qt 6.12 pour Android + Qt hôte de même version, Android SDK, NDK
+r30, JDK 21, CMake, Ninja et la cible Rust Android :
+
+```bash
+rustup target add aarch64-linux-android
+export QT_ANDROID_PATH="$HOME/Qt/6.12.1/android_arm64_v8a"
+export QT_HOST_PATH="$HOME/Qt/6.12.1/gcc_64"
+export ANDROID_SDK_ROOT="$HOME/Android/Sdk"
+export ANDROID_NDK_ROOT="$HOME/Android/Sdk/ndk/30.0.16248370"
+./packaging/android/build-apk.sh
+```
+
+L'APK est produit dans `build-android/android-build/`. Le script utilise
+l'intégration CMake de CXX-Qt (Corrosion) et `androiddeployqt` via la cible
+`apk` de Qt. Limites connues de ce premier portage : pas de service de premier
+plan Android (le système peut suspendre la capture/lecture quand l'application
+passe en arrière-plan ou que l'écran s'éteint), et la compilation APK n'a pas
+pu être exécutée dans l'environnement de développement sans SDK/NDK ni Qt pour
+Android installés.
+
 ## Tests
 
 ```bash

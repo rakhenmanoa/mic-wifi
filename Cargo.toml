@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Wireless microphone intercom and remote alarm over UDP using Rust, Qt 6 QML (CXX-Qt), and CPAL"
 
+[lib]
+name = "mic_wifi"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 audiopus = { version = "0.2.0", features = ["coder"] }
 cpal = "0.15"
@@ -15,6 +20,9 @@ libc = "0.2"
 ringbuf = "0.4"
 sha2 = "0.10"
 socket2 = "0.6"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ndk-context = "0.1"
 
 [build-dependencies]
 cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
