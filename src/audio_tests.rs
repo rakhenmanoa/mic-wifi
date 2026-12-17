@@ -670,7 +670,7 @@ fn simulate_loop(
 
 #[test]
 fn feedback_loop_is_silenced_quickly_without_lasting_gain_loss() {
-    for gain in [1.6_f32, 3.0] {
+    for gain in [1.6_f32, 3.0, 6.0, 10.0] {
         let off = simulate_loop(false, None, 6.0, gain, true);
         let on = simulate_loop(true, None, 6.0, gain, true);
         println!(
@@ -686,15 +686,25 @@ fn feedback_loop_is_silenced_quickly_without_lasting_gain_loss() {
             "pic de larsen trop fort: {:.3}",
             on.peak_rms
         );
-        assert!(on.loud_ms <= 60.0, "larsen audible {} ms", on.loud_ms);
         assert!(on.tail_rms < 0.005, "larsen résiduel: {:.4}", on.tail_rms);
+        if gain <= 6.0 {
+            assert!(on.loud_ms <= 60.0, "larsen audible {} ms", on.loud_ms);
+        } else {
+            // Gain de boucle extrême (+20 dB au-dessus de l'unité) : le
+            // suppresseur réduit fortement le gain, le pic reste maîtrisé
+            // mais la boucle met quelques dizaines de ms de plus à céder.
+            assert!(on.loud_ms <= 200.0, "larsen audible {} ms", on.loud_ms);
+        }
         // Le gain revient après la détection (le coupe-bande suffit) : avant,
-        // il restait réduit à ~0,6 pendant 15 s.
-        assert!(
-            on.mean_duck > 0.65,
-            "gain micro trop réduit: {:.2}",
-            on.mean_duck
-        );
+        // il restait réduit à ~0,6 pendant 15 s. Avec un gain de boucle
+        // élevé, le plancher de réduction reste bas tant que ça siffle.
+        if gain <= 3.0 {
+            assert!(
+                on.mean_duck > 0.65,
+                "gain micro trop réduit: {:.2}",
+                on.mean_duck
+            );
+        }
     }
 }
 

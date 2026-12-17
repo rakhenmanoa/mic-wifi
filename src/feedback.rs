@@ -107,11 +107,16 @@ pub(crate) struct FeedbackSuppressor {
     sustain: usize,
     engage_samples: usize,
     notches: Vec<Option<Biquad>>,
+    /// Fréquence accordée de chaque coupe-bande (Hz).
+    notch_freqs: Vec<f32>,
     /// Secondes de maintien restantes pour chaque coupe-bande.
     holds: Vec<f32>,
     env_alpha: f32,
     /// Réduction de gain automatique pendant un larsen (1,0 = aucun).
     duck: f32,
+    /// Plancher de la réduction de gain : abaissé quand le larsen revient
+    /// malgré le coupe-bande (gros haut-parleur : gain de boucle très élevé).
+    duck_limit: f32,
     /// Bande suivie par le compteur de passages par zéro.
     crossing_band: usize,
     crossing_prev: f32,
@@ -131,15 +136,22 @@ const SUPPRESSOR_DETECTOR_Q: f32 = 8.0;
 /// dérive légèrement en fréquence, un notch trop fin le manquerait.
 const SUPPRESSOR_NOTCH_Q: f32 = 15.0;
 /// Fenêtre de mesure de la fréquence du sifflement (passages par zéro).
-const SUPPRESSOR_MEASURE_SECS: f32 = 0.04;
+const SUPPRESSOR_MEASURE_SECS: f32 = 0.035;
 /// Réduction maximale du gain micro pendant un larsen.
 const SUPPRESSOR_DUCK_MIN: f32 = 0.35;
 /// Temps de retour du gain après la fin du larsen (s). Le coupe-bande, lui,
 /// reste en place : le gain n'a pas besoin de rester réduit pour autant.
 const SUPPRESSOR_DUCK_RECOVER_SECS: f32 = 1.2;
+/// Plancher absolu de la réduction de gain quand le larsen s'acharne.
+const SUPPRESSOR_DUCK_FLOOR_MIN: f32 = 0.05;
+/// Énergie au-delà de laquelle un larsen déjà coupé est jugé encore audible
+/// (≈ -33 dBFS) : seul un sifflement fort fait baisser le plancher de gain.
+const SUPPRESSOR_RETRIGGER_LEVEL: f32 = 5.0e-4;
+/// Temps de remontée du plancher vers sa valeur nominale (s).
+const SUPPRESSOR_DUCK_LIMIT_RECOVER_SECS: f32 = 8.0;
 /// Durée de sifflement continu avant d'engager un coupe-bande : un peu plus que
 /// la fenêtre de mesure pour que la fréquence soit connue avant d'agir.
-const SUPPRESSOR_ENGAGE_SECS: f32 = 0.05;
+const SUPPRESSOR_ENGAGE_SECS: f32 = 0.035;
 /// Maintien d'un coupe-bande après la dernière détection : assez long pour ne
 /// pas libérer la raie et la laisser siffler à nouveau toutes les secondes.
 const SUPPRESSOR_RELEASE_SECS: f32 = 15.0;
@@ -182,9 +194,11 @@ impl FeedbackSuppressor {
             sustain: 0,
             engage_samples: (SUPPRESSOR_ENGAGE_SECS * rate) as usize,
             notches: vec![None; band_count],
+            notch_freqs: vec![0.0; band_count],
             holds: vec![0.0; band_count],
             env_alpha: 1.0 / (SUPPRESSOR_ENV_SECS * rate),
             duck: 1.0,
+            duck_limit: SUPPRESSOR_DUCK_MIN,
             crossing_band: usize::MAX,
             crossing_prev: 0.0,
             crossing_first: 0,
@@ -262,6 +276,8 @@ impl FeedbackSuppressor {
         self.total_env = 0.0;
         self.envelope.iter_mut().for_each(|e| *e = 0.0);
         self.duck = 1.0;
+        self.duck_limit = SUPPRESSOR_DUCK_MIN;
+        self.notch_freqs.iter_mut().for_each(|f| *f = 0.0);
     }
 
     /// Niveau de réduction de gain à appliquer pendant un larsen.
@@ -303,25 +319,48 @@ impl FeedbackSuppressor {
             && tonal
             && best_env > SUPPRESSOR_DOMINANCE * self.total_env;
         if dominant {
+            // Réaction immédiate : dès qu'un sifflement audible se concentre
+            // dans une bande, on baisse le gain sans attendre la confirmation
+            // (un gros haut-parleur à fort gain de boucle monte très vite).
+            if best_env > SUPPRESSOR_RETRIGGER_LEVEL {
+                self.duck = self.duck.min(SUPPRESSOR_DUCK_MIN);
+            }
             self.track_crossings(best, best_band);
             self.sustain += 1;
             if self.sustain >= self.engage_samples {
-                if self.notches[best].is_none() {
-                    let band_center = self.centers[best];
-                    let measured = self.measured_freq;
-                    let frequency =
-                        if measured > band_center * 0.9 && measured < band_center * 1.111 {
-                            measured
-                        } else {
-                            self.peak_frequency(best)
-                        };
+                let band_center = self.centers[best];
+                let measured = self.measured_freq;
+                let frequency = if measured > band_center * 0.9 && measured < band_center * 1.111 {
+                    measured
+                } else {
+                    self.peak_frequency(best)
+                };
+                let already_notched = self.notches[best].is_some();
+                // Si le sifflement a dérivé (autre raie de la pièce, température,
+                // déplacement), on réaccorde le coupe-bande au lieu de le laisser
+                // à côté de la nouvelle fréquence.
+                let retuned = already_notched
+                    && (self.notch_freqs[best] - frequency).abs() > self.notch_freqs[best] * 0.003;
+                if !already_notched || retuned {
                     self.notches[best] =
                         Some(Biquad::notch(self.rate, frequency, SUPPRESSOR_NOTCH_Q));
+                    self.notch_freqs[best] = frequency;
                 }
                 self.holds[best] = SUPPRESSOR_RELEASE_SECS;
                 self.sustain = 0;
                 // Réduction de gain pour casser la boucle sur les gros HP.
-                self.duck = SUPPRESSOR_DUCK_MIN;
+                // Si le larsen revient fort sur une fréquence déjà coupée,
+                // c'est que le gain de boucle est trop fort pour un seul
+                // coupe-bande : on abaisse encore le plancher. Un résidu
+                // faible laissé par le coupe-bande ne touche pas au gain.
+                if already_notched && !retuned {
+                    if best_env > SUPPRESSOR_RETRIGGER_LEVEL {
+                        self.duck_limit = (self.duck_limit * 0.25).max(SUPPRESSOR_DUCK_FLOOR_MIN);
+                        self.duck = self.duck.min(self.duck_limit);
+                    }
+                } else {
+                    self.duck = self.duck.min(self.duck_limit);
+                }
             }
         } else {
             self.sustain = 0;
@@ -331,10 +370,16 @@ impl FeedbackSuppressor {
 
         let tick = 1.0 / self.rate;
 
+        // Le plancher remonte lentement quand plus rien ne siffle.
+        self.duck_limit +=
+            (SUPPRESSOR_DUCK_MIN - self.duck_limit) * (tick / SUPPRESSOR_DUCK_LIMIT_RECOVER_SECS);
+        self.duck_limit = self
+            .duck_limit
+            .clamp(SUPPRESSOR_DUCK_FLOOR_MIN, SUPPRESSOR_DUCK_MIN);
         // Retour progressif du gain vers 1,0 quand le larsen s'est tu.
         let recover = 1.0 - SUPPRESSOR_DUCK_MIN;
         self.duck += (1.0 - self.duck) * (tick / SUPPRESSOR_DUCK_RECOVER_SECS) * recover;
-        self.duck = self.duck.clamp(SUPPRESSOR_DUCK_MIN, 1.0);
+        self.duck = self.duck.clamp(self.duck_limit, 1.0);
         let mut y = x;
         for index in 0..self.notches.len() {
             if self.holds[index] > 0.0 {
