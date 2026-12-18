@@ -33,6 +33,11 @@ fi
 
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-android}"
 
+# Lie libopus statiquement : sur Android il n'y a pas de libopus système et
+# la bibliothèque statique est intégrée à la staticlib Rust.
+export OPUS_STATIC=1
+export LIBOPUS_STATIC=1
+
 cmake -S "$ROOT/android" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
     -DQT_HOST_PATH="$QT_HOST_PATH" \

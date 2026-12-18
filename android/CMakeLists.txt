@@ -42,6 +42,11 @@ if(QT_ANDROID_QMAKE)
     set(CXXQT_QMAKE_ARG QMAKE "${QT_ANDROID_QMAKE}")
 endif()
 
+# Le rcc de l'hôte est compilé avec zstd, mais Qt pour Android n'expose pas
+# qt_resourceFeatureZstd : forcer zlib évite un symbole indéfini à l'édition
+# de liens.
+set(CMAKE_AUTORCC_OPTIONS "--compress-algo" "zlib")
+
 cxx_qt_import_crate(
     MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml"
     CRATES mic_wifi
@@ -67,6 +72,7 @@ target_link_libraries(
         Qt6::Qml
         Qt6::Quick
         Qt6::QuickControls2
+        OpenSLES
 )
 
 set_target_properties(
