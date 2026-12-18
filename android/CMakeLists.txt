@@ -34,7 +34,7 @@ cxx_qt_import_qml_module(
     SOURCE_CRATE mic_wifi
 )
 
-qt_add_executable(mic_wifi_app android/main.cpp)
+qt_add_executable(mic_wifi_app "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
 
 target_link_libraries(
     mic_wifi_app
