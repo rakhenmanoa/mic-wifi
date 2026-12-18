@@ -217,27 +217,29 @@ jobs:
             adb shell am start -W -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
             sleep 20
             adb exec-out screencap -p > screenshot.png
-            adb shell input tap 140 127
-            sleep 2
-            adb exec-out screencap -p > shot_receiver_tab.png
-            adb shell input tap 54 127
-            sleep 1
             adb shell input tap 80 282
-            sleep 8
+            sleep 10
             adb exec-out screencap -p > shot_emitter.png
+            adb shell dumpsys activity services com.wirelessmic.alarm > services_emitter.txt
+            adb shell input tap 140 127
+            sleep 5
+            adb exec-out screencap -p > shot_receiver_tab.png
+            adb shell input tap 150 300
+            sleep 10
+            adb exec-out screencap -p > shot_receiver.png
             adb shell dumpsys activity services com.wirelessmic.alarm > services.txt
             adb shell "dumpsys wifi | grep -iE 'lock|multicast'" > wifilocks.txt || true
             adb logcat -d -v time > logcat.txt
             adb logcat -d -v time --pid=$(adb shell pidof com.wirelessmic.alarm) > applog.txt || true
             adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -E "Qt|default|qml|AndroidRuntime|FATAL|libc|DEBUG|wirelessmic|mic-wifi|mic_wifi" logcat.txt | grep -vE "dex2oat|jdwp|artd|Invalid channel configuration" | tail -n 150; exit 1; }
             if grep -E "plugin .* not found|is not installed|is not a type|ReferenceError|TypeError|Cannot read property|Unable to assign" applog.txt || grep -E "FATAL EXCEPTION|SIGSEGV|SIGABRT|JNI DETECTED ERROR" logcat.txt; then echo "Erreur QML ou crash detecte dans logcat"; exit 1; else echo "VERIFY-OK: no crash or QML error detected"; fi
-            echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview|Invalid channel configuration" applog.txt | cut -c1-260 | tail -n 120; echo "=====APPLOG-END====="
-            echo "=====AUDIO-BEGIN====="; grep -iE "mic-wifi|oboe|AAudio|MicWifiService|Foreground|startForeground|SecurityException|AudioRecord|AudioTrack" logcat.txt | grep -v "Invalid channel configuration" | cut -c1-260 | tail -n 80; echo "=====AUDIO-END====="
-            echo "=====SERVICES-BEGIN====="; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested|app=" services.txt | cut -c1-240 | head -20; echo "=====SERVICES-END====="
-            echo "=====WIFILOCKS-BEGIN====="; cut -c1-240 wifilocks.txt | head -20; echo "=====WIFILOCKS-END====="
-            echo "=====SHOT-BEGIN====="; base64 -w 2000 screenshot.png; echo "=====SHOT-END====="
+            echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview|Invalid channel configuration|CompatibilityChangeReporter" applog.txt | cut -c1-260 | tail -n 80; echo "=====APPLOG-END====="
+            echo "=====AUDIO-BEGIN====="; grep -iE "mic-wifi|oboe|AAudio|MicWifiService|Foreground|startForeground|SecurityException|AudioRecord|AudioTrack|ANR|not responding" logcat.txt | grep -v "Invalid channel configuration" | cut -c1-260 | tail -n 80; echo "=====AUDIO-END====="
+            echo "=====SERVICES-BEGIN====="; echo "--- apres micro"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services_emitter.txt | cut -c1-240 | head -12; echo "--- apres recepteur"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services.txt | cut -c1-240 | head -12; echo "=====SERVICES-END====="
+            echo "=====WIFILOCKS-BEGIN====="; cut -c1-200 wifilocks.txt | head -14; echo "=====WIFILOCKS-END====="
+            echo "=====SHOT-BEGIN====="; base64 -w 2000 shot_emitter.png; echo "=====SHOT-END====="
             echo "=====SHOT2-BEGIN====="; base64 -w 2000 shot_receiver_tab.png; echo "=====SHOT2-END====="
-            echo "=====SHOT3-BEGIN====="; base64 -w 2000 shot_emitter.png; echo "=====SHOT3-END====="
+            echo "=====SHOT3-BEGIN====="; base64 -w 2000 shot_receiver.png; echo "=====SHOT3-END====="
 
       - name: Upload emulator diagnostics
         if: always()
@@ -250,5 +252,7 @@ jobs:
             screenshot.png
             shot_receiver_tab.png
             shot_emitter.png
+            shot_receiver.png
+            services_emitter.txt
             services.txt
           if-no-files-found: warn
