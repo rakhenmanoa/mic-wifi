@@ -27,6 +27,13 @@ constexpr const char *kServiceClass = "com/wirelessmic/alarm/MicWifiService";
 // laisserait un pointeur invalide, fatal au premier accès audio.
 QJniObject *applicationContext = nullptr;
 
+// Une exception Java en attente ferait avorter le prochain appel JNI.
+void clearJniExceptions()
+{
+    QJniEnvironment env;
+    env.checkAndClearExceptions();
+}
+
 void requestNotificationPermission()
 {
     const QJniObject context = QNativeInterface::QAndroidApplication::context();
@@ -37,7 +44,7 @@ void requestNotificationPermission()
         "requestNotificationPermission",
         "(Landroid/content/Context;)V",
         context.object());
-    QJniEnvironment::checkAndClearExceptions();
+    clearJniExceptions();
 }
 
 // Les journaux de mesure de latence (CSV) vont dans le dossier de fichiers
@@ -54,7 +61,7 @@ void configureDataDirectory()
         "externalFilesPath",
         "(Landroid/content/Context;)Ljava/lang/String;",
         context.object());
-    QJniEnvironment::checkAndClearExceptions();
+    clearJniExceptions();
     if (path.isValid())
         qputenv("XDG_STATE_HOME", path.toString().toUtf8());
 }
@@ -81,7 +88,7 @@ extern "C" void mic_wifi_android_set_active(bool microphone, bool speaker)
         QJniObject::callStaticMethod<void>(
             kServiceClass, "stop", "(Landroid/content/Context;)V", context.object());
     }
-    QJniEnvironment::checkAndClearExceptions();
+    clearJniExceptions();
 }
 
 int main(int argc, char *argv[])
