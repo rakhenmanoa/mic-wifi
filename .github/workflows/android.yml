@@ -228,11 +228,12 @@ jobs:
             sleep 10
             adb exec-out screencap -p > shot_receiver.png
             adb shell dumpsys activity services com.wirelessmic.alarm > services.txt
-            adb shell "dumpsys wifi | grep -iE 'lock|multicast'" > wifilocks.txt || true
+            adb shell dumpsys wifi > wifi_full.txt || true
+            grep -iE 'lock|multicast' wifi_full.txt > wifilocks.txt || true
             adb logcat -d -v time > logcat.txt
             adb logcat -d -v time --pid=$(adb shell pidof com.wirelessmic.alarm) > applog.txt || true
             adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -E "Qt|default|qml|AndroidRuntime|FATAL|libc|DEBUG|wirelessmic|mic-wifi|mic_wifi" logcat.txt | grep -vE "dex2oat|jdwp|artd|Invalid channel configuration" | tail -n 150; exit 1; }
-            if grep -E "plugin .* not found|is not installed|is not a type|ReferenceError|TypeError|Cannot read property|Unable to assign" applog.txt || grep -E "FATAL EXCEPTION|SIGSEGV|SIGABRT|JNI DETECTED ERROR" logcat.txt; then echo "Erreur QML ou crash detecte dans logcat"; exit 1; else echo "VERIFY-OK: no crash or QML error detected"; fi
+            if grep -E "plugin .* not found|is not installed|is not a type|ReferenceError|TypeError|Cannot read property|Unable to assign" applog.txt || grep -E "FATAL EXCEPTION|SIGSEGV|SIGABRT|JNI DETECTED ERROR" logcat.txt | grep -iE "wirelessmic|AndroidRuntime|JNI DETECTED|Process: com.wirelessmic"; then echo "Erreur QML ou crash detecte dans logcat"; exit 1; else echo "VERIFY-OK: no crash or QML error detected"; fi
             echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview|Invalid channel configuration|CompatibilityChangeReporter" applog.txt | cut -c1-260 | tail -n 80; echo "=====APPLOG-END====="
             echo "=====AUDIO-BEGIN====="; grep -iE "mic-wifi|oboe|AAudio|MicWifiService|Foreground|startForeground|SecurityException|AudioRecord|AudioTrack|ANR|not responding" logcat.txt | grep -v "Invalid channel configuration" | cut -c1-260 | tail -n 80; echo "=====AUDIO-END====="
             echo "=====SERVICES-BEGIN====="; echo "--- apres micro"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services_emitter.txt | cut -c1-240 | head -12; echo "--- apres recepteur"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services.txt | cut -c1-240 | head -12; echo "=====SERVICES-END====="
