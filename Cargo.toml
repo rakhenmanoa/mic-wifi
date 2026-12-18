@@ -1,8 +1,12 @@
 [package]
-name = "wireless-mic-alarm"
+name = "mic_wifi"
 version = "0.1.0"
 edition = "2021"
 description = "Wireless microphone intercom and remote alarm over UDP using Rust, Qt 6 QML (CXX-Qt), and CPAL"
+
+[[bin]]
+name = "wireless-mic-alarm"
+path = "src/main.rs"
 
 [lib]
 name = "mic_wifi"

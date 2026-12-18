@@ -44,7 +44,7 @@ endif()
 
 cxx_qt_import_crate(
     MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml"
-    CRATES wireless-mic-alarm
+    CRATES mic_wifi
     LOCKED
     ${CXXQT_QMAKE_ARG}
     QT_MODULES Qt::Core Qt::Gui Qt::Qml Qt::Quick Qt::QuickControls2
