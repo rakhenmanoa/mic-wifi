@@ -45,7 +45,7 @@ jobs:
           java-version: "21"
 
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config libgl1-mesa-dev libgl-dev libegl-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config libgl1-mesa-dev libgl-dev libegl-dev libxkbcommon-dev lld
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -128,7 +128,7 @@ jobs:
           echo "Android: $ANDROID_DIR"
 
       - name: Install system deps
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libasound2-dev libudev-dev pkg-config libgl1-mesa-dev libgl-dev libegl-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libasound2-dev libudev-dev pkg-config libgl1-mesa-dev libgl-dev libegl-dev libxkbcommon-dev lld
 
       - name: Build APK
         env:
