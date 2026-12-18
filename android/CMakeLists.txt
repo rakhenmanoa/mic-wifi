@@ -21,10 +21,32 @@ if(NOT CxxQt_FOUND)
     FetchContent_MakeAvailable(CxxQt)
 endif()
 
+# CXX-Qt utilise qmake pour localiser les en-têtes et bibliothèques Qt.
+# En compilation croisée Android, Qt::qmake pointe vers l'outil hôte ; on
+# prend plutôt le qmake du kit Android pour que les en-têtes cibles
+# (ex. QtCore/qjnitypes.h) soient trouvés.
+set(QT_ANDROID_QMAKE "")
+if(Qt6_DIR)
+    get_filename_component(_qt_prefix "${Qt6_DIR}/../../.." ABSOLUTE)
+    foreach(_qmake_name qmake6 qmake)
+        if(EXISTS "${_qt_prefix}/bin/${_qmake_name}")
+            set(QT_ANDROID_QMAKE "${_qt_prefix}/bin/${_qmake_name}")
+            break()
+        endif()
+    endforeach()
+endif()
+message(STATUS "QMAKE pour CXX-Qt : ${QT_ANDROID_QMAKE}")
+
+set(CXXQT_QMAKE_ARG)
+if(QT_ANDROID_QMAKE)
+    set(CXXQT_QMAKE_ARG QMAKE "${QT_ANDROID_QMAKE}")
+endif()
+
 cxx_qt_import_crate(
     MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml"
     CRATES wireless-mic-alarm
     LOCKED
+    ${CXXQT_QMAKE_ARG}
     QT_MODULES Qt::Core Qt::Gui Qt::Qml Qt::Quick Qt::QuickControls2
 )
 
