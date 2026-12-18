@@ -1,0 +1,11 @@
+[package]
+name = "udp-sink"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Outil de test (CI) : récepteur sans carte son, sans dépendance à Qt.
+[workspace]
+
+[dependencies]
+audiopus = { version = "0.2.0", features = ["coder"] }

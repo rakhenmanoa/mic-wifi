@@ -374,6 +374,7 @@ impl qobject::WirelessMicController {
             self.as_mut()
                 .set_status_text(QString::from("Émetteur micro arrêté."));
             self.as_mut().maybe_stop_telemetry();
+            self.as_mut().sync_foreground_service();
             return;
         }
 
@@ -405,6 +406,7 @@ impl qobject::WirelessMicController {
                 self.as_mut()
                     .set_status_text(QString::from(&format!("Micro sans fil actif → {endpoint}")));
                 self.as_mut().ensure_telemetry_thread();
+                self.as_mut().sync_foreground_service();
             }
             Err(err) => {
                 self.as_mut().set_status_text(QString::from(&err));
@@ -425,6 +427,7 @@ impl qobject::WirelessMicController {
             self.as_mut()
                 .set_status_text(QString::from("Récepteur arrêté."));
             self.as_mut().maybe_stop_telemetry();
+            self.as_mut().sync_foreground_service();
             return;
         }
 
@@ -437,6 +440,7 @@ impl qobject::WirelessMicController {
                     "Récepteur en écoute sur UDP :{port}"
                 )));
                 self.as_mut().ensure_telemetry_thread();
+                self.as_mut().sync_foreground_service();
             }
             Err(err) => {
                 self.as_mut().set_status_text(QString::from(&err));
@@ -559,6 +563,7 @@ impl qobject::WirelessMicController {
                     self.as_mut().maybe_stop_telemetry();
                 }
             }
+            self.as_mut().sync_foreground_service();
         }
     }
 
@@ -947,6 +952,12 @@ impl qobject::WirelessMicController {
                 }
             }
         });
+    }
+
+    /// Android : le service de premier plan suit l'état du micro et du
+    /// récepteur (processus gardé actif écran éteint). Sans effet ailleurs.
+    fn sync_foreground_service(self: Pin<&mut Self>) {
+        crate::platform::set_foreground_service(*self.emitter_running(), *self.receiver_running());
     }
 
     fn maybe_stop_telemetry(self: Pin<&mut Self>) {

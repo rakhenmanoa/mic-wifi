@@ -141,6 +141,8 @@ jobs:
           ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
           QT_ANDROID_ABIS: ${{ matrix.abi }}
           BUILD_DIR: ${{ github.workspace }}/build-android-${{ matrix.abi }}
+          # Options par Intent : uniquement dans l'APK x86_64 de test (émulateur).
+          MIC_WIFI_CMAKE_ARGS: ${{ matrix.abi == 'x86_64' && '-DMIC_WIFI_ALLOW_INTENT_ARGS=ON' || '' }}
         run: ./packaging/android/build-apk.sh
 
       - name: Locate APK
@@ -161,6 +163,13 @@ jobs:
     runs-on: ubuntu-24.04
     needs: build
     steps:
+      - uses: actions/checkout@v4
+
+      - name: Build udp-sink (récepteur de test sans Qt)
+        run: |
+          sudo apt-get update && sudo apt-get install -y libopus0 libopus-dev pkg-config
+          cargo build --release --locked --manifest-path tools/udp-sink/Cargo.toml
+
       - name: Download x86_64 APK
         uses: actions/download-artifact@v4
         with:
@@ -211,8 +220,70 @@ jobs:
           arch: x86_64
           script: |
             adb install ${{ steps.signed.outputs.path }}
-            adb shell am start -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
+            adb shell pm grant com.wirelessmic.alarm android.permission.RECORD_AUDIO
+            adb shell pm grant com.wirelessmic.alarm android.permission.POST_NOTIFICATIONS || true
+            adb logcat -c
+            setsid nohup tools/udp-sink/target/release/udp-sink 45454 120 50 > sink.log 2>&1 &
+            adb shell "am start -W -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity --es mic_wifi_args '--target 10.0.2.2 --start-emitter --continuous --no-discovery'"
             sleep 20
-            adb logcat -d > logcat.txt
-            adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -iE "wirelessmic|mic_wifi|Qt|AndroidRuntime|FATAL|linker|DEBUG" logcat.txt | tail -n 200; exit 1; }
-            if grep -iE "FATAL EXCEPTION|AndroidRuntime:.*at .*\.|SIGSEGV|SIGABRT" logcat.txt; then echo "Crash detected in logcat"; exit 1; else echo "No crash detected"; fi
+            adb exec-out screencap -p > screenshot.png
+            sleep 10
+            adb exec-out screencap -p > shot_emitter.png
+            adb shell dumpsys activity services com.wirelessmic.alarm > services_emitter.txt
+            adb shell input tap 140 127
+            sleep 5
+            adb exec-out screencap -p > shot_receiver_tab.png
+            adb shell input tap 150 300
+            sleep 10
+            adb exec-out screencap -p > shot_receiver.png
+            adb shell dumpsys activity services com.wirelessmic.alarm > services.txt
+            adb shell input keyevent KEYCODE_HOME
+            sleep 20
+            adb shell pidof com.wirelessmic.alarm > bg_pid.txt || echo none > bg_pid.txt
+            adb shell dumpsys activity services com.wirelessmic.alarm > services_bg.txt
+            adb shell am start -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
+            sleep 6
+            adb shell input tap 250 127
+            sleep 4
+            adb exec-out screencap -p > shot_network.png
+            adb shell input tap 140 127
+            sleep 3
+            adb shell input tap 150 300
+            sleep 6
+            adb shell dumpsys activity services com.wirelessmic.alarm > services_stopped.txt
+            adb exec-out screencap -p > shot_stopped.png
+            adb shell dumpsys wifi > wifi_full.txt || true
+            grep -iE 'lock|multicast' wifi_full.txt > wifilocks.txt || true
+            adb logcat -d -v time > logcat.txt
+            adb logcat -d -v time --pid=$(adb shell pidof com.wirelessmic.alarm) > applog.txt || true
+            adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -E "Qt|default|qml|AndroidRuntime|FATAL|libc|DEBUG|wirelessmic|mic-wifi|mic_wifi" logcat.txt | grep -vE "dex2oat|jdwp|artd|Invalid channel configuration" | tail -n 150; exit 1; }
+            if grep -E "plugin .* not found|is not installed|is not a type|ReferenceError|TypeError|Cannot read property|Unable to assign" applog.txt || grep -E "FATAL EXCEPTION|SIGSEGV|SIGABRT|JNI DETECTED ERROR" logcat.txt | grep -iE "wirelessmic|AndroidRuntime|JNI DETECTED|Process: com.wirelessmic"; then echo "Erreur QML ou crash detecte dans logcat"; exit 1; else echo "VERIFY-OK: no crash or QML error detected"; fi
+            echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview|Invalid channel configuration|CompatibilityChangeReporter" applog.txt | cut -c1-260 | tail -n 80; echo "=====APPLOG-END====="
+            echo "=====AUDIO-BEGIN====="; grep -iE "mic-wifi|oboe|AAudio|MicWifiService|Foreground|startForeground|SecurityException|AudioRecord|AudioTrack|ANR|not responding" logcat.txt | grep -v "Invalid channel configuration" | cut -c1-260 | tail -n 80; echo "=====AUDIO-END====="
+            echo "=====SERVICES-BEGIN====="; echo "--- apres micro"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services_emitter.txt | cut -c1-240 | head -12; echo "--- apres recepteur"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services.txt | cut -c1-240 | head -12; echo "=====SERVICES-END====="
+            echo "=====E2E-BEGIN====="; sleep 5; cat sink.log; pgrep -x udp-sink > /dev/null && echo "(sink encore en attente)" && pkill -x udp-sink; echo "=====E2E-END====="
+            echo "=====BG-BEGIN====="; echo "pid apres 20s en arriere-plan: $(cat bg_pid.txt)"; grep -E "isForeground|types=" services_bg.txt | cut -c1-120 | head -4; echo "--- apres arret du recepteur"; grep -E "ServiceRecord|isForeground" services_stopped.txt | cut -c1-120 | head -4; echo "=====BG-END====="
+            echo "=====WIFILOCKS-BEGIN====="; cut -c1-200 wifilocks.txt | head -14; echo "=====WIFILOCKS-END====="
+            echo "=====SHOT-BEGIN====="; base64 -w 2000 shot_emitter.png; echo "=====SHOT-END====="
+            echo "=====SHOT2-BEGIN====="; base64 -w 2000 shot_receiver_tab.png; echo "=====SHOT2-END====="
+            echo "=====SHOT3-BEGIN====="; base64 -w 2000 shot_receiver.png; echo "=====SHOT3-END====="
+            echo "=====SHOT4-BEGIN====="; base64 -w 2000 shot_network.png; echo "=====SHOT4-END====="
+            echo "=====SHOT5-BEGIN====="; base64 -w 2000 shot_stopped.png; echo "=====SHOT5-END====="
+            grep -q "E2E-OK" sink.log || { echo "E2E-FAILED: le recepteur n'a pas recu de flux Opus valide"; exit 1; }
+            echo "E2E-PASSED"
+
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-diagnostics
+          path: |
+            logcat.txt
+            applog.txt
+            screenshot.png
+            shot_receiver_tab.png
+            shot_emitter.png
+            shot_receiver.png
+            services_emitter.txt
+            services.txt
+          if-no-files-found: warn

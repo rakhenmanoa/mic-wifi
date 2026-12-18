@@ -63,11 +63,20 @@ Le portage Android réutilise la même interface QML et le même moteur Rust/CPA
 
 - interface tactile forcée (vue mobile à 3 onglets), sans zone de notification
   de bureau (`Tray.qml` n'est chargé que hors Android) ;
-- demande de la permission `RECORD_AUDIO` au démarrage et initialisation du
-  contexte JNI attendu par CPAL/Oboe ;
+- demande de la permission `RECORD_AUDIO` au démarrage (puis de
+  `POST_NOTIFICATIONS` sur Android 13+) et initialisation du contexte JNI
+  attendu par CPAL/Oboe ;
+- **service de premier plan** (`MicWifiService`, type `microphone` et/ou
+  `mediaPlayback`) démarré tant que le micro ou le récepteur tourne : le
+  processus reste actif écran éteint ou application en arrière-plan, avec un
+  verrou multicast (annonces de découverte en broadcast), un verrou Wi-Fi faible
+  latence et un verrou CPU partiel. Il est arrêté avec l'application ;
 - permissions réseau local (UDP audio, alarme, découverte) déclarées dans
   `packaging/android/package/AndroidManifest.xml` ;
-- icônes de lancement générées dans `packaging/android/package/res/`.
+- icônes de lancement générées dans `packaging/android/package/res/` ;
+- les journaux CSV de mesure de latence sont écrits dans le dossier de fichiers
+  externe de l'application (`/sdcard/Android/data/com.wirelessmic.alarm/files/mic-wifi/`),
+  récupérables avec `adb pull`.
 
 Prérequis : Qt 6.12 pour Android + Qt hôte de même version, Android SDK, NDK
 r30, JDK 21, CMake, Ninja et la cible Rust Android :
@@ -83,11 +92,26 @@ export ANDROID_NDK_ROOT="$HOME/Android/Sdk/ndk/30.0.16248370"
 
 L'APK est produit dans `build-android/android-build/`. Le script utilise
 l'intégration CMake de CXX-Qt (Corrosion) et `androiddeployqt` via la cible
-`apk` de Qt. Limites connues de ce premier portage : pas de service de premier
-plan Android (le système peut suspendre la capture/lecture quand l'application
-passe en arrière-plan ou que l'écran s'éteint), et la compilation APK n'a pas
-pu être exécutée dans l'environnement de développement sans SDK/NDK ni Qt pour
-Android installés.
+`apk` de Qt. `QT_QML_ROOT_PATH` pointe vers `qml/` : sans cela
+`androiddeployqt` ne détecte pas `import QtQuick.Controls` et n'embarque pas le
+plugin QML, ce qui fait quitter l'application dès le démarrage.
+
+La CI (`.github/workflows/android.yml`) compile les APK `arm64-v8a` et `x86_64`,
+puis lance l'APK x86_64 sur un émulateur Android 14 : elle échoue si le processus
+meurt ou si le QML journalise une erreur, et publie le logcat et une capture
+d'écran de l'application (artefact `emulator-diagnostics`).
+
+Limites connues :
+
+- **Latence** : le backend Oboe de CPAL 0.15 n'active pas le mode
+  `PerformanceMode::LowLatency` d'Oboe ; la capture et la lecture Android ont donc
+  une latence nettement supérieure aux ~5 ms visés sur bureau. La latence
+  réelle sur appareil n'a pas encore été mesurée.
+- La découverte envoie ses annonces en broadcast limité (`255.255.255.255`) :
+  avec le Wi-Fi et les données mobiles actifs, Android peut router ce
+  datagramme vers le mauvais réseau.
+- Pas d'argument de ligne de commande sur Android : les options `--start-*`,
+  `--target`… ne sont pas utilisables.
 
 ## Tests
 

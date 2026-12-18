@@ -1355,8 +1355,15 @@ ApplicationWindow {
     // Mise en page générale
     // ------------------------------------------------------------------
     ColumnLayout {
+        // Android force l'affichage bord à bord : SafeArea.margins vaut 0 sur
+        // le bureau et décale le contenu sous la barre d'état, l'encoche et
+        // la barre de navigation sur téléphone.
+        readonly property real pad: root.isMobile ? 12 : 16
         anchors.fill: parent
-        anchors.margins: root.isMobile ? 12 : 16
+        anchors.leftMargin: pad + SafeArea.margins.left
+        anchors.rightMargin: pad + SafeArea.margins.right
+        anchors.topMargin: pad + SafeArea.margins.top
+        anchors.bottomMargin: pad + SafeArea.margins.bottom
         spacing: root.isMobile ? 10 : 12
 
         // ================================================================

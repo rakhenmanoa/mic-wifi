@@ -30,3 +30,8 @@ ndk-context = "0.1"
 
 [build-dependencies]
 cxx-qt-build = { version = "0.10", features = ["link_qt_object_files"] }
+
+# cpal 0.15.3 vendorisé : seul src/host/oboe/mod.rs diffère de la version
+# publiée (flux Oboe en PerformanceMode::LowLatency, voir vendor/cpal/MIC_WIFI_PATCH.md).
+[patch.crates-io]
+cpal = { path = "vendor/cpal" }
