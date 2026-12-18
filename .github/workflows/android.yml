@@ -217,7 +217,7 @@ jobs:
             adb shell am start -W -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
             sleep 20
             adb exec-out screencap -p > screenshot.png
-            adb shell input tap 80 282
+            adb shell input tap 80 310
             sleep 10
             adb exec-out screencap -p > shot_emitter.png
             adb shell dumpsys activity services com.wirelessmic.alarm > services_emitter.txt
