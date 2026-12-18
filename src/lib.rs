@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod cli;
 pub mod discovery;
 pub mod feedback;
+pub mod platform;
 pub mod protocol;
 pub mod theme;
 
