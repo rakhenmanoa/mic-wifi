@@ -50,6 +50,11 @@ export CC="$NDK_PREBUILT/bin/${NDK_TRIPLE}${API_LEVEL}-clang"
 export CXX="$NDK_PREBUILT/bin/${NDK_TRIPLE}${API_LEVEL}-clang++"
 export AR="$NDK_PREBUILT/bin/llvm-ar"
 export RANLIB="$NDK_PREBUILT/bin/llvm-ranlib"
+export STRIP="$NDK_PREBUILT/bin/llvm-strip"
+# Les scripts configure (autoconf) ne reçoivent pas --host de la part
+# d'audiopus_sys : host_alias dans l'environnement leur indique la compilation
+# croisée et évite qu'ils tentent d'exécuter les binaires de test.
+export host_alias="$NDK_TRIPLE"
 export HOST_CC="${HOST_CC:-cc}"
 export HOST_CXX="${HOST_CXX:-c++}"
 
