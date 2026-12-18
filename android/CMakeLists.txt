@@ -61,7 +61,15 @@ cxx_qt_import_qml_module(
     SOURCE_CRATE mic_wifi
 )
 
+# Builds de test uniquement : accepte des options CLI via l'Intent de lancement
+# (extra `mic_wifi_args`). Désactivé par défaut, car une application tierce
+# pourrait sinon démarrer le micro vers la cible de son choix.
+option(MIC_WIFI_ALLOW_INTENT_ARGS "Autorise les options CLI par Intent (test)" OFF)
+
 qt_add_executable(mic_wifi_app "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
+if(MIC_WIFI_ALLOW_INTENT_ARGS)
+    target_compile_definitions(mic_wifi_app PRIVATE MIC_WIFI_ALLOW_INTENT_ARGS)
+endif()
 
 target_link_libraries(
     mic_wifi_app

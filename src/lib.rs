@@ -20,6 +20,27 @@ pub extern "C" fn mic_wifi_cli_init() {
     }
 }
 
+/// Variante Android : les options arrivent dans une chaîne séparée par des
+/// espaces (extra d'Intent `mic_wifi_args`, voir android/main.cpp). Une chaîne
+/// nulle, vide ou invalide laisse les valeurs par défaut.
+///
+/// # Safety
+/// `args` doit être nul ou pointer vers une chaîne C terminée par un octet nul.
+#[no_mangle]
+pub unsafe extern "C" fn mic_wifi_cli_init_with(args: *const std::ffi::c_char) {
+    if args.is_null() {
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(args) }.to_string_lossy();
+    let argv =
+        std::iter::once("mic-wifi".to_string()).chain(text.split_whitespace().map(str::to_string));
+    match cli::parse(argv) {
+        Ok(cli::ParseResult::Run(options)) => cli::install(options),
+        Ok(_) => {}
+        Err(error) => eprintln!("mic-wifi: options ignorées : {error}"),
+    }
+}
+
 /// Fournit à CPAL (backend Oboe/Android) le JavaVM et le Context Android.
 /// CPAL lit ces pointeurs via le crate `ndk_context`, qui doit être initialisé
 /// avant le premier accès audio.

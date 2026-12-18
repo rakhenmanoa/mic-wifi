@@ -120,6 +120,18 @@ fn discovery_socket(discovery_port: u16) -> io::Result<UdpSocket> {
     Ok(socket.into())
 }
 
+/// Broadcast dirigé d'un réseau domestique en supposant un masque /24 (le cas
+/// courant des box et points d'accès Android). Renvoie `None` pour une adresse
+/// qui n'est pas un IPv4 privé exploitable (loopback, publique, invalide).
+fn directed_broadcast(local_ip: &str) -> Option<Ipv4Addr> {
+    let ip: Ipv4Addr = local_ip.parse().ok()?;
+    if !ip.is_private() {
+        return None;
+    }
+    let [a, b, c, _] = ip.octets();
+    Some(Ipv4Addr::new(a, b, c, 255))
+}
+
 fn unique_instance_id() -> u64 {
     let epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -172,6 +184,14 @@ fn discovery_loop(
                 .min(u16::MAX as u32) as u16;
             let packet = encode_announcement(instance_id, state.role_flags(), port);
             let _ = socket.send_to(&packet, broadcast);
+            // Sur Android (plusieurs interfaces, économie d'énergie Wi-Fi) le
+            // broadcast global part parfois sur la mauvaise interface ou est
+            // filtré : on double avec le broadcast dirigé du sous-réseau.
+            if let Some(directed) = directed_broadcast(&crate::protocol::detect_local_ip()) {
+                if directed != Ipv4Addr::BROADCAST {
+                    let _ = socket.send_to(&packet, SocketAddr::from((directed, discovery_port)));
+                }
+            }
             next_announcement = Instant::now() + ANNOUNCE_EVERY;
         }
 
@@ -208,5 +228,26 @@ fn discovery_loop(
             }
             Err(_) => thread::sleep(RECEIVE_TIMEOUT),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::directed_broadcast;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn directed_broadcast_follows_private_subnet() {
+        assert_eq!(
+            directed_broadcast("192.168.43.17"),
+            Some(Ipv4Addr::new(192, 168, 43, 255))
+        );
+        assert_eq!(
+            directed_broadcast("10.0.2.16"),
+            Some(Ipv4Addr::new(10, 0, 2, 255))
+        );
+        assert_eq!(directed_broadcast("127.0.0.1"), None);
+        assert_eq!(directed_broadcast("8.8.8.8"), None);
+        assert_eq!(directed_broadcast("pas une ip"), None);
     }
 }

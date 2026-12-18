@@ -14,6 +14,7 @@
 #include <cstdio>
 
 extern "C" void mic_wifi_cli_init();
+extern "C" void mic_wifi_cli_init_with(const char *args);
 extern "C" void mic_wifi_set_android_context(void *java_vm, void *context);
 
 namespace {
@@ -65,6 +66,29 @@ void configureDataDirectory()
     if (path.isValid())
         qputenv("XDG_STATE_HOME", path.toString().toUtf8());
 }
+
+#ifdef MIC_WIFI_ALLOW_INTENT_ARGS
+// Options de ligne de commande passées par l'Intent de lancement :
+//   adb shell am start -n ... --es mic_wifi_args "--target 10.0.2.2 --start-emitter"
+// Réservé aux builds de test : sinon n'importe quelle application pourrait
+// lancer le micro vers une cible de son choix.
+QByteArray intentArguments()
+{
+    const QJniObject activity = QNativeInterface::QAndroidApplication::context();
+    if (!activity.isValid())
+        return {};
+    const QJniObject intent =
+        activity.callObjectMethod("getIntent", "()Landroid/content/Intent;");
+    clearJniExceptions();
+    if (!intent.isValid())
+        return {};
+    const QJniObject key = QJniObject::fromString(QStringLiteral("mic_wifi_args"));
+    const QJniObject value = intent.callObjectMethod(
+        "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;", key.object());
+    clearJniExceptions();
+    return value.isValid() ? value.toString().toUtf8() : QByteArray();
+}
+#endif
 
 } // namespace
 
@@ -125,6 +149,11 @@ int main(int argc, char *argv[])
     });
 
     mic_wifi_cli_init();
+#ifdef MIC_WIFI_ALLOW_INTENT_ARGS
+    const QByteArray intentArgs = intentArguments();
+    if (!intentArgs.isEmpty())
+        mic_wifi_cli_init_with(intentArgs.constData());
+#endif
 
     QQmlApplicationEngine engine;
     const QUrl url(QStringLiteral("qrc:/qt/qml/com/wirelessmic/alarm/qml/Main.qml"));

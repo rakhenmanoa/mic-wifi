@@ -69,7 +69,8 @@ cmake -S "$ROOT/android" -B "$BUILD_DIR" -G Ninja \
     -DANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" \
     -DANDROID_NDK_ROOT="$ANDROID_NDK_ROOT" \
     -DQT_ANDROID_ABIS="$ABI" \
-    -DCMAKE_BUILD_TYPE=Release
+    -DCMAKE_BUILD_TYPE=Release \
+    ${MIC_WIFI_CMAKE_ARGS:-}
 
 cmake --build "$BUILD_DIR" --target apk
 
