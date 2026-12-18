@@ -32,6 +32,26 @@ if [ ! -f "$TOOLCHAIN" ]; then
 fi
 
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-android}"
+ABI="${QT_ANDROID_ABIS:-arm64-v8a}"
+API_LEVEL="${ANDROID_API_LEVEL:-28}"
+
+# audiopus_sys compile libopus avec autotools (./configure + make), qui ne
+# connaît que CC/CXX/AR/RANLIB globaux : on pointe ceux-ci vers le NDK pour
+# éviter d'intégrer des objets compilés pour l'hôte.
+case "$ABI" in
+    arm64-v8a)    NDK_TRIPLE="aarch64-linux-android" ;;
+    armeabi-v7a)  NDK_TRIPLE="armv7a-linux-androideabi" ;;
+    x86_64)       NDK_TRIPLE="x86_64-linux-android" ;;
+    x86)          NDK_TRIPLE="i686-linux-android" ;;
+    *) echo "ABI Android inconnue : $ABI" >&2; exit 1 ;;
+esac
+NDK_PREBUILT="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+export CC="$NDK_PREBUILT/bin/${NDK_TRIPLE}${API_LEVEL}-clang"
+export CXX="$NDK_PREBUILT/bin/${NDK_TRIPLE}${API_LEVEL}-clang++"
+export AR="$NDK_PREBUILT/bin/llvm-ar"
+export RANLIB="$NDK_PREBUILT/bin/llvm-ranlib"
+export HOST_CC="${HOST_CC:-cc}"
+export HOST_CXX="${HOST_CXX:-c++}"
 
 # Lie libopus statiquement : sur Android il n'y a pas de libopus système et
 # la bibliothèque statique est intégrée à la staticlib Rust.
@@ -43,7 +63,7 @@ cmake -S "$ROOT/android" -B "$BUILD_DIR" -G Ninja \
     -DQT_HOST_PATH="$QT_HOST_PATH" \
     -DANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" \
     -DANDROID_NDK_ROOT="$ANDROID_NDK_ROOT" \
-    -DQT_ANDROID_ABIS="${QT_ANDROID_ABIS:-arm64-v8a}" \
+    -DQT_ANDROID_ABIS="$ABI" \
     -DCMAKE_BUILD_TYPE=Release
 
 cmake --build "$BUILD_DIR" --target apk
