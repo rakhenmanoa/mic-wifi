@@ -148,12 +148,15 @@ int main(int argc, char *argv[])
         requestNotificationPermission();
     });
 
-    mic_wifi_cli_init();
+    // Les options ne s'installent qu'une fois (OnceLock côté Rust) : on choisit
+    // donc la source avant d'appeler, au lieu d'installer les défauts d'abord.
 #ifdef MIC_WIFI_ALLOW_INTENT_ARGS
     const QByteArray intentArgs = intentArguments();
     if (!intentArgs.isEmpty())
         mic_wifi_cli_init_with(intentArgs.constData());
+    else
 #endif
+        mic_wifi_cli_init();
 
     QQmlApplicationEngine engine;
     const QUrl url(QStringLiteral("qrc:/qt/qml/com/wirelessmic/alarm/qml/Main.qml"));

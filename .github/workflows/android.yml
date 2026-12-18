@@ -166,7 +166,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build udp-sink (récepteur de test sans Qt)
-        run: cargo build --release --locked --manifest-path tools/udp-sink/Cargo.toml
+        run: |
+          sudo apt-get update && sudo apt-get install -y libopus0 libopus-dev pkg-config
+          cargo build --release --locked --manifest-path tools/udp-sink/Cargo.toml
 
       - name: Download x86_64 APK
         uses: actions/download-artifact@v4
