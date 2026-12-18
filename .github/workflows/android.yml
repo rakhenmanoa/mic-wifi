@@ -228,6 +228,21 @@ jobs:
             sleep 10
             adb exec-out screencap -p > shot_receiver.png
             adb shell dumpsys activity services com.wirelessmic.alarm > services.txt
+            adb shell input keyevent KEYCODE_HOME
+            sleep 20
+            adb shell pidof com.wirelessmic.alarm > bg_pid.txt || echo none > bg_pid.txt
+            adb shell dumpsys activity services com.wirelessmic.alarm > services_bg.txt
+            adb shell am start -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
+            sleep 6
+            adb shell input tap 250 127
+            sleep 4
+            adb exec-out screencap -p > shot_network.png
+            adb shell input tap 140 127
+            sleep 3
+            adb shell input tap 150 300
+            sleep 6
+            adb shell dumpsys activity services com.wirelessmic.alarm > services_stopped.txt
+            adb exec-out screencap -p > shot_stopped.png
             adb shell dumpsys wifi > wifi_full.txt || true
             grep -iE 'lock|multicast' wifi_full.txt > wifilocks.txt || true
             adb logcat -d -v time > logcat.txt
@@ -237,10 +252,13 @@ jobs:
             echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview|Invalid channel configuration|CompatibilityChangeReporter" applog.txt | cut -c1-260 | tail -n 80; echo "=====APPLOG-END====="
             echo "=====AUDIO-BEGIN====="; grep -iE "mic-wifi|oboe|AAudio|MicWifiService|Foreground|startForeground|SecurityException|AudioRecord|AudioTrack|ANR|not responding" logcat.txt | grep -v "Invalid channel configuration" | cut -c1-260 | tail -n 80; echo "=====AUDIO-END====="
             echo "=====SERVICES-BEGIN====="; echo "--- apres micro"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services_emitter.txt | cut -c1-240 | head -12; echo "--- apres recepteur"; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested" services.txt | cut -c1-240 | head -12; echo "=====SERVICES-END====="
+            echo "=====BG-BEGIN====="; echo "pid apres 20s en arriere-plan: $(cat bg_pid.txt)"; grep -E "isForeground|types=" services_bg.txt | cut -c1-120 | head -4; echo "--- apres arret du recepteur"; grep -E "ServiceRecord|isForeground" services_stopped.txt | cut -c1-120 | head -4; echo "=====BG-END====="
             echo "=====WIFILOCKS-BEGIN====="; cut -c1-200 wifilocks.txt | head -14; echo "=====WIFILOCKS-END====="
             echo "=====SHOT-BEGIN====="; base64 -w 2000 shot_emitter.png; echo "=====SHOT-END====="
             echo "=====SHOT2-BEGIN====="; base64 -w 2000 shot_receiver_tab.png; echo "=====SHOT2-END====="
             echo "=====SHOT3-BEGIN====="; base64 -w 2000 shot_receiver.png; echo "=====SHOT3-END====="
+            echo "=====SHOT4-BEGIN====="; base64 -w 2000 shot_network.png; echo "=====SHOT4-END====="
+            echo "=====SHOT5-BEGIN====="; base64 -w 2000 shot_stopped.png; echo "=====SHOT5-END====="
 
       - name: Upload emulator diagnostics
         if: always()
