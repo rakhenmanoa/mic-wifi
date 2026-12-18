@@ -23,7 +23,7 @@ endif()
 
 cxx_qt_import_crate(
     MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml"
-    CRATES mic_wifi
+    CRATES wireless-mic-alarm
     LOCKED
     QT_MODULES Qt::Core Qt::Gui Qt::Qml Qt::Quick Qt::QuickControls2
 )
@@ -34,10 +34,10 @@ cxx_qt_import_qml_module(
     SOURCE_CRATE mic_wifi
 )
 
-qt_add_executable(mic_wifi android/main.cpp)
+qt_add_executable(mic_wifi_app android/main.cpp)
 
 target_link_libraries(
-    mic_wifi
+    mic_wifi_app
     PRIVATE
         mic_wifi_qml_module
         Qt6::Core
@@ -48,7 +48,7 @@ target_link_libraries(
 )
 
 set_target_properties(
-    mic_wifi
+    mic_wifi_app
     PROPERTIES
         QT_ANDROID_PACKAGE_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../packaging/android/package"
         QT_ANDROID_MIN_SDK_VERSION 28
