@@ -213,5 +213,6 @@ jobs:
             adb install ${{ steps.signed.outputs.path }}
             adb shell am start -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
             sleep 20
-            adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; exit 1; }
-            adb logcat -d | grep -iE "FATAL EXCEPTION|AndroidRuntime:.*at .*\.|SIGSEGV|SIGABRT" && { echo "Crash detected in logcat"; exit 1; } || echo "No crash detected"
+            adb logcat -d > logcat.txt
+            adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -iE "wirelessmic|mic_wifi|Qt|AndroidRuntime|FATAL|linker|DEBUG" logcat.txt | tail -n 200; exit 1; }
+            if grep -iE "FATAL EXCEPTION|AndroidRuntime:.*at .*\.|SIGSEGV|SIGABRT" logcat.txt; then echo "Crash detected in logcat"; exit 1; else echo "No crash detected"; fi
