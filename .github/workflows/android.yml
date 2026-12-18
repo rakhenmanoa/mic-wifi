@@ -211,8 +211,24 @@ jobs:
           arch: x86_64
           script: |
             adb install ${{ steps.signed.outputs.path }}
-            adb shell am start -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
+            adb shell pm grant com.wirelessmic.alarm android.permission.RECORD_AUDIO
+            adb shell pm grant com.wirelessmic.alarm android.permission.POST_NOTIFICATIONS || true
+            adb logcat -c
+            adb shell am start -W -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
             sleep 20
-            adb logcat -d > logcat.txt
-            adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -iE "wirelessmic|mic_wifi|Qt|AndroidRuntime|FATAL|linker|DEBUG" logcat.txt | tail -n 200; exit 1; }
-            if grep -iE "FATAL EXCEPTION|AndroidRuntime:.*at .*\.|SIGSEGV|SIGABRT" logcat.txt; then echo "Crash detected in logcat"; exit 1; else echo "No crash detected"; fi
+            adb exec-out screencap -p > screenshot.png
+            adb logcat -d -v time > logcat.txt
+            adb logcat -d -v time --pid=$(adb shell pidof com.wirelessmic.alarm) > applog.txt || true
+            adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -E "Qt|default|qml|AndroidRuntime|FATAL|libc|DEBUG|wirelessmic|mic-wifi|mic_wifi" logcat.txt | grep -vE "dex2oat|jdwp|artd" | tail -n 150; exit 1; }
+            if grep -E "plugin .* not found|is not installed|is not a type|ReferenceError|TypeError|Cannot read property|Unable to assign" applog.txt || grep -E "FATAL EXCEPTION|SIGSEGV|SIGABRT|JNI DETECTED ERROR" logcat.txt; then echo "Erreur QML ou crash detecte dans logcat"; exit 1; else echo "No crash or QML error detected"; fi
+
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-diagnostics
+          path: |
+            logcat.txt
+            applog.txt
+            screenshot.png
+          if-no-files-found: warn
