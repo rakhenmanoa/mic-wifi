@@ -217,10 +217,25 @@ jobs:
             adb shell am start -W -n com.wirelessmic.alarm/org.qtproject.qt.android.bindings.QtActivity
             sleep 20
             adb exec-out screencap -p > screenshot.png
+            adb shell input tap 140 127
+            sleep 2
+            adb exec-out screencap -p > shot_receiver_tab.png
+            adb shell input tap 54 127
+            sleep 1
+            adb shell input tap 80 282
+            sleep 8
+            adb exec-out screencap -p > shot_emitter.png
+            adb shell dumpsys activity services com.wirelessmic.alarm > services.txt
+            adb shell "dumpsys wifi | grep -iE 'lock|multicast'" > wifilocks.txt || true
             adb logcat -d -v time > logcat.txt
             adb logcat -d -v time --pid=$(adb shell pidof com.wirelessmic.alarm) > applog.txt || true
-            echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview" applog.txt | cut -c1-260 | tail -n 150; echo "=====APPLOG-END====="
+            echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview|Invalid channel configuration" applog.txt | cut -c1-260 | tail -n 120; echo "=====APPLOG-END====="
+            echo "=====AUDIO-BEGIN====="; grep -iE "mic-wifi|oboe|AAudio|MicWifiService|Foreground|startForeground|SecurityException|AudioRecord|AudioTrack" logcat.txt | grep -v "Invalid channel configuration" | cut -c1-260 | tail -n 80; echo "=====AUDIO-END====="
+            echo "=====SERVICES-BEGIN====="; grep -E "ServiceRecord|isForeground|foregroundId|foregroundServiceType|types=|startRequested|app=" services.txt | cut -c1-240 | head -20; echo "=====SERVICES-END====="
+            echo "=====WIFILOCKS-BEGIN====="; cut -c1-240 wifilocks.txt | head -20; echo "=====WIFILOCKS-END====="
             echo "=====SHOT-BEGIN====="; base64 -w0 screenshot.png; echo; echo "=====SHOT-END====="
+            echo "=====SHOT2-BEGIN====="; base64 -w0 shot_receiver_tab.png; echo; echo "=====SHOT2-END====="
+            echo "=====SHOT3-BEGIN====="; base64 -w0 shot_emitter.png; echo; echo "=====SHOT3-END====="
             adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -E "Qt|default|qml|AndroidRuntime|FATAL|libc|DEBUG|wirelessmic|mic-wifi|mic_wifi" logcat.txt | grep -vE "dex2oat|jdwp|artd" | tail -n 150; exit 1; }
             if grep -E "plugin .* not found|is not installed|is not a type|ReferenceError|TypeError|Cannot read property|Unable to assign" applog.txt || grep -E "FATAL EXCEPTION|SIGSEGV|SIGABRT|JNI DETECTED ERROR" logcat.txt; then echo "Erreur QML ou crash detecte dans logcat"; exit 1; else echo "No crash or QML error detected"; fi
 
