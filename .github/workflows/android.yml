@@ -219,6 +219,8 @@ jobs:
             adb exec-out screencap -p > screenshot.png
             adb logcat -d -v time > logcat.txt
             adb logcat -d -v time --pid=$(adb shell pidof com.wirelessmic.alarm) > applog.txt || true
+            echo "=====APPLOG-BEGIN====="; grep -vE "ziparchive|dex2oat|nativeloader|GraphicsEnv|WindowManager|ImeTracker|CoreBackPreview" applog.txt | cut -c1-260 | tail -n 150; echo "=====APPLOG-END====="
+            echo "=====SHOT-BEGIN====="; base64 -w0 screenshot.png; echo; echo "=====SHOT-END====="
             adb shell pidof com.wirelessmic.alarm || { echo "App is NOT running"; grep -E "Qt|default|qml|AndroidRuntime|FATAL|libc|DEBUG|wirelessmic|mic-wifi|mic_wifi" logcat.txt | grep -vE "dex2oat|jdwp|artd" | tail -n 150; exit 1; }
             if grep -E "plugin .* not found|is not installed|is not a type|ReferenceError|TypeError|Cannot read property|Unable to assign" applog.txt || grep -E "FATAL EXCEPTION|SIGSEGV|SIGABRT|JNI DETECTED ERROR" logcat.txt; then echo "Erreur QML ou crash detecte dans logcat"; exit 1; else echo "No crash or QML error detected"; fi
 
